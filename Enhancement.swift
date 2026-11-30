@@ -26,6 +26,8 @@ final class EnhancementRouter {
     private(set) var gainDB: Float
     private var voiceOptions: VoiceProcessingOptions
     private var processors: [VoiceProcessor] = []
+    // Sample-queue only. Never report the raw input as successful boost output.
+    private(set) var outputLevelDB: Float = -160
 
     static func destination() throws -> AudioDeviceID {
         var property = SystemAudio.address(kAudioHardwarePropertyDevices), size: UInt32 = 0
@@ -66,6 +68,7 @@ final class EnhancementRouter {
         return actual
     }
     private func resetOutput() {
+        outputLevelDB = -160
         player.stop(); engine.stop()
         lock.lock(); generation += 1; queued = 0; lock.unlock()
         converter = nil; inputFormat = nil; processors = []
@@ -104,6 +107,7 @@ final class EnhancementRouter {
     }
     // Bound queued audio to avoid growing latency.
     func consume(_ sample: CMSampleBuffer) {
+        outputLevelDB = -160
         let now = ProcessInfo.processInfo.systemUptime
         if error != nil && now < retryAt { return }
         if error != nil || currentOutput() != deviceID || !engine.isRunning {
@@ -143,6 +147,7 @@ final class EnhancementRouter {
         guard output.frameLength > 0, let channels = output.floatChannelData else { return }
         for channel in 0..<Int(format.channelCount) {
             processors[channel].process(channels[channel], count: Int(output.frameLength), gainDB: gainDB, options: voiceOptions)
+            outputLevelDB = max(outputLevelDB, audioLevelDB(channels[channel], count: Int(output.frameLength)))
         }
         lock.lock(); queued += 1; let ticket = generation; lock.unlock()
         player.scheduleBuffer(output, completionCallbackType: .dataConsumed) { [weak self] _ in

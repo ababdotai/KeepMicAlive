@@ -313,7 +313,7 @@ final class ControlPanel: NSViewController {
         icon.imageScaling = .scaleProportionallyDown
         icon.widthAnchor.constraint(equalToConstant: 32).isActive = true
         icon.heightAnchor.constraint(equalToConstant: 32).isActive = true
-        let text = NSStackView(views: [label(title, size: 13, weight: .semibold), label(subtitle, size: 11, secondary: true)])
+        let text = NSStackView(views: [label(title, size: 13, weight: .bold), label(subtitle, size: 11, secondary: true)])
         text.orientation = .vertical; text.alignment = .leading; text.spacing = 2
         let row = NSStackView(views: [icon, text, NSView()]); row.spacing = 8; row.alignment = .centerY
         if let control {

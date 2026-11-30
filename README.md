@@ -29,22 +29,36 @@ With your MacBook closed and an external display connected, a Bluetooth mic may 
 
 Keeps an audio stream open on your chosen microphone. **No recordings. No uploads.**
 
+**With whisper boost enabled:**
+
+Mic → sampling → optional denoise & voice clarity → gain & peak control → BlackHole → dictation app
+
+| Stage | What happens |
+| --- | --- |
+| Sampling | Captures small audio buffers continuously; resamples them to match BlackHole's format. |
+| Adaptive denoise | Estimates background noise by frequency. Softly lowers it during pauses, with fast opening and a tail hold to help preserve quiet words. |
+| Voice clarity | Cuts low rumble below 80 Hz and gently lifts the speech band around 2.2 kHz. |
+| Gain & peak control | Adds +6 / +12 / +18 dB, then smoothly limits loud peaks. |
+| Virtual mic output | Sends processed audio to BlackHole 2ch, which you select in your dictation app. |
+
+All processing runs locally with macOS audio APIs and Accelerate—no AI model downloads. **Speaker separation is not implemented:** these filters cannot reliably isolate your voice from someone else's. Recognition improvements still need an A/B test.
+
 **[Download the app](https://github.com/ababdotai/KeepMicAlive/releases/latest/download/KeepMicAlive-universal.dmg)** · macOS 14+ · Apple Silicon & Intel · No compilation needed.
 
 Open the DMG, drag **KeepMicAlive** into **Applications**, and launch it. If upgrading from Mic KeepAlive, quit and remove the old app to avoid duplicates; settings use the same app identifier. Allow microphone access, then choose your mic and start keep-alive from the menu bar. Use the same mic in your dictation app.
 
-**[1.5.2](https://github.com/ababdotai/KeepMicAlive/releases/tag/v1.5.2):** one-click download, install and restart from GitHub Releases, plus optional gentle denoise and voice clarity.
+**[1.5.3](https://github.com/ababdotai/KeepMicAlive/releases/tag/v1.5.3):** adaptive denoise during pauses, processed-output metering, bolder panel headings and a concise audio-pipeline guide.
 
 Enable **Launch at login** and/or **Restore previous keep-alive on launch** in the menu if needed. Restore applies only when keep-alive was on at the previous exit. macOS may ask you to approve the login item.
 
-<sub>Not Apple-notarized. If macOS blocks the first launch, use System Settings → Privacy & Security → Open Anyway for this trusted download. [Apple’s instructions](https://support.apple.com/en-us/102445). [ZIP alternative](https://github.com/ababdotai/KeepMicAlive/releases/latest/download/KeepMicAlive-universal.zip).</sub>
+<sub>Not Apple-notarized. If macOS blocks the first launch, use System Settings → Privacy & Security → Open Anyway for this trusted download. After an upgrade, macOS may also require microphone access to be allowed again under Privacy & Security → Microphone. [Apple’s instructions](https://support.apple.com/en-us/102445). [ZIP alternative](https://github.com/ababdotai/KeepMicAlive/releases/latest/download/KeepMicAlive-universal.zip).</sub>
 
 # What you get
 
 - **Stay in flow:** reduce mic wake-up delays between spoken coding instructions.
 - **Bluetooth-first:** use AirPods or a DJI Bluetooth mic. USB and other macOS inputs work too.
 - **Frequent devices first:** remembers successful manual switches, with recent use breaking ties. Controls stay in an open panel; click outside to dismiss.
-- **Readable status:** a plain mic means available; a shield means keep-alive is healthy; a plus above it means boost is running. The mic fills with the input level, an hourglass means recovery is pending, and a disconnect badge means the target mic is unavailable. No menu bar text. Turning keep-alive off also disables whisper boost, releases the mic and stops level monitoring.
+- **Readable status:** a plain mic means available; a shield means keep-alive is healthy; a plus above it means boost is running. The mic fills with the processed output level while boost is active, or the raw input level during ordinary keep-alive. An hourglass means recovery is pending, and a disconnect badge means the target mic is unavailable. No menu bar text. Turning keep-alive off also disables whisper boost, releases the mic and stops level monitoring.
 - **Release updates:** version badge and update button in the header. Checks GitHub at launch and every 8 hours; a download button appears for a newer stable release. Click to download, verify, install and restart automatically. Your current audio settings resume after an update; checks and downloads do not interrupt capture.
 - **Your language:** follows macOS—English or Chinese.
 - **Automatic recovery:** sleep or disconnect pauses capture; wake or reconnect the same mic to resume. Stop cancels recovery.
@@ -56,4 +70,4 @@ Enable **Launch at login** and/or **Restore previous keep-alive on launch** in t
 
 <sub>Build from source (Xcode 26+ for icon compilation): <code>make run</code> · Test: <code>make test</code> · Package: <code>make release</code></sub>
 
-**Optional whisper boost:** install BlackHole 2ch using the panel’s official download link, enable boost, then select **BlackHole 2ch** in your dictation app. Boost enables keep-alive; stopping keep-alive turns both off. After stopping boost, switch dictation back to your physical mic. BlackHole is not bundled. Optional **Gentle denoise** reduces steady noise; **Voice clarity** cuts rumble and emphasizes speech before gain. Both start off for easy A/B testing. Local DSP, no AI speech separation; recognition gains are unproven. [Setup & comparison guide / 试用说明](docs/WHISPER-BOOST.md).
+**Try whisper boost:** install BlackHole 2ch from the panel’s download link, enable boost, then select **BlackHole 2ch** in your dictation app. Boost also enables keep-alive; stopping keep-alive turns both off. Switch dictation back to your physical mic after stopping boost. Denoise and voice clarity are optional and start off. BlackHole is installed separately. [Setup & A/B test guide / 试用说明](docs/WHISPER-BOOST.md).
