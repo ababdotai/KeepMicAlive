@@ -81,7 +81,9 @@ final class SampleSink: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
     var enhancement: EnhancementRouter?
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         enhancement?.consume(sampleBuffer)
-        let db = connection.audioChannels.map { $0.averagePowerLevel }.max() ?? -160
+        // Boost displays the processed BlackHole feed; ordinary keep-alive
+        // displays the physical microphone. Do not hide noise in the UI alone.
+        let db = enhancement?.outputLevelDB ?? connection.audioChannels.map { $0.averagePowerLevel }.max() ?? -160
         lock.lock(); last = ProcessInfo.processInfo.systemUptime; level = normalizedLevel(db); lock.unlock()
     }
     func reset() { lock.lock(); last = 0; level = 0; lock.unlock() }
@@ -541,6 +543,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else { levels = Array(repeating: 0, count: 5) }
         item.button?.image = meterImage(levels, state: state, enhanced: enhancementEnabled && healthy)
         let description = (selectedName ?? L("unknown_device")) + "\n" + message + "\n" + L(state.textKey)
+            + "\n" + L(enhancementEnabled ? "meter_boost" : "meter_raw")
         item.button?.toolTip = description
         if state != lastIndicator || enhancementEnabled {
             item.button?.setAccessibilityLabel(description)

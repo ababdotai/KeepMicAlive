@@ -50,7 +50,7 @@
 "enhance_failed" = "Whisper boost output failed. Check BlackHole 2ch.";
 "enhance_running" = "Boost sending → BlackHole 2ch";
 "enhance_help" = "How to test whisper boost…";
-"enhance_instructions" = "1. Enable boost\nChoose a physical mic in this app. Turning on “Boost quiet speech” automatically enables keep-alive. Start at +12 dB.\n\n2. Set up your dictation app\nChoose BlackHole 2ch as its microphone. If it has no device selector, change the system input to BlackHole instead; leave boost enabled with the original mic selected here. Keep music output unchanged.\n\n3. Compare results\nRead the same sentence at the same volume using the physical mic and then BlackHole. Reduce gain if noise is too loud; increase it if speech is still too quiet. For an A/B test, keep BlackHole and the same gain selected. Try “Gentle denoise”, then “Voice clarity”. Denoise reduces steady noise; clarity cuts rumble and gently emphasizes speech. If quiet word endings disappear or hiss gets stronger, turn that option off. These are local filters, not AI speech separation; recognition gains need testing.\n\n4. Finish\nSwitch your dictation app (and system input, if changed) back to the physical mic before turning boost off. Turning boost off preserves keep-alive; turning keep-alive off disables both. Turning boost off or quitting stops this app’s audio to BlackHole.\n\nAfter a normal relaunch, boost and both filters are off; gain resets to +12 dB. In-app updates resume your current audio settings. No audio is saved or uploaded. AirPods capture may still affect music quality.";
+"enhance_instructions" = "1. Enable boost\nChoose a physical mic in this app. Turning on “Boost quiet speech” automatically enables keep-alive. Start at +12 dB.\n\n2. Set up your dictation app\nChoose BlackHole 2ch as its microphone. If it has no device selector, change the system input to BlackHole instead; leave boost enabled with the original mic selected here. Keep music output unchanged.\n\n3. Compare results\nRead the same sentence at the same volume using the physical mic and then BlackHole. Reduce gain if noise is too loud; increase it if speech is still too quiet. For an A/B test, keep BlackHole and the same gain selected. Try “Adaptive denoise”, then “Voice clarity”. Denoise reduces steady noise; clarity cuts rumble and gently emphasizes speech. If quiet word endings disappear or hiss gets stronger, turn that option off. These are local filters, not AI speech separation; recognition gains need testing.\n\n4. Finish\nSwitch your dictation app (and system input, if changed) back to the physical mic before turning boost off. Turning boost off preserves keep-alive; turning keep-alive off disables both. Turning boost off or quitting stops this app’s audio to BlackHole.\n\nAfter a normal relaunch, boost and both filters are off; gain resets to +12 dB. In-app updates resume your current audio settings. No audio is saved or uploaded. AirPods capture may still affect music quality.";
 "panel_keep" = "Keep microphone ready";
 "panel_boost" = "Boost quiet speech";
 "panel_microphone" = "Microphone";
@@ -90,11 +90,11 @@
 "panel_virtual_expand" = "Show virtual devices";
 "panel_virtual_collapse" = "Hide virtual devices";
 
-"panel_noise_reduction" = "Gentle denoise";
+"panel_noise_reduction" = "Adaptive denoise";
 "panel_voice_clarity" = "Voice clarity";
-"panel_noise_hint" = "Reduces steady background noise, with at most 6 dB attenuation per frequency band. No hard noise gate.";
+"panel_noise_hint" = "Learns background noise and reduces it further during pauses. Fast opening and a tail hold avoid hard muting. Very quiet sounds may still be reduced.";
 "panel_clarity_hint" = "Cuts low rumble below 80 Hz and gently boosts speech presence around 2.2 kHz.";
-"panel_processing_hint" = "Optional · Denoise reduces steady noise; clarity brings speech forward. Active only while boost is on.";
+"panel_processing_hint" = "Optional · Denoise reduces noise during pauses; clarity emphasizes speech. The icon meters the processed boost output.";
 
 "update_current_version" = "Installed version %@";
 "update_check" = "Check for updates";
@@ -119,3 +119,5 @@
 "update_install_failed" = "Update failed. Your existing app is retained. %@";
 "update_move_app" = "Move the app to a writable Applications folder before updating.";
 "update_manual_installer" = "This release requires manual installation. Open the downloaded DMG and replace the app.";
+"meter_boost" = "Level: processed boost output";
+"meter_raw" = "Level: raw microphone input";
