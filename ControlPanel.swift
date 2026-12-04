@@ -23,6 +23,7 @@ struct PanelState {
     var restore: Bool
     var boostStoppedNotice: Bool = false
     var voiceOptions = VoiceProcessingOptions()
+    var recoveryHint: String?
 }
 private final class PanelDocument: NSView {
     override var isFlipped: Bool { true }
@@ -460,8 +461,8 @@ final class ControlPanel: NSViewController {
         status.stringValue = state.status
         system.stringValue = L("system_input", state.systemName)
         system.isHidden = state.devices.first(where: { $0.id == state.selectedID })?.name == state.systemName
-        captureHint.stringValue = L("boost_stopped_notice")
-        captureHint.isHidden = !state.boostStoppedNotice
+        captureHint.stringValue = [state.recoveryHint, state.boostStoppedNotice ? L("boost_stopped_notice") : nil].compactMap { $0 }.joined(separator: "\n")
+        captureHint.isHidden = captureHint.stringValue.isEmpty
         keepIcon.contentTintColor = state.requested ? .controlAccentColor : .secondaryLabelColor
         boostIcon.contentTintColor = state.enhancement ? .systemPurple : .secondaryLabelColor
         keep.state = state.requested ? .on : .off; keep.isEnabled = state.canToggle && (state.requested || !state.devices.isEmpty)
@@ -586,6 +587,17 @@ final class ControlPanel: NSViewController {
         state.enhancement = true; state.requested = true; state.boostStoppedNotice = false
         panel.update(state)
         assert(panel.captureHint.isHidden)
+        state.recoveryHint = L("fallback_active", "Mac microphone", "AirPods")
+        state.selectedID = "mic"
+        panel.update(state)
+        assert(!panel.captureHint.isHidden && panel.captureHint.stringValue.contains("AirPods"))
+        assert(panel.tiles.first(where: { $0.deviceID == "mic" })?.state == .on)
+        state.boostStoppedNotice = true
+        panel.update(state)
+        assert(panel.captureHint.stringValue.contains(L("boost_stopped_notice")))
+        state.recoveryHint = nil; state.boostStoppedNotice = false
+        panel.update(state)
+        assert(panel.captureHint.isHidden && panel.view.frame.width == 380)
         panel.showNotice("Test guidance")
         assert(!panel.noteGroup.isHidden)
         assert(!panel.startupGroup.isHidden)

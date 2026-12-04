@@ -2,6 +2,43 @@ import AVFoundation
 import CoreAudio
 import AudioToolbox
 
+/// Inspect transient PCM only; no copy, recording, RMS threshold or speech gate.
+/// Unknown/unsupported layouts return nil and cannot trigger silence recovery.
+func captureContainsSignal(_ sample: CMSampleBuffer) -> Bool? {
+    guard CMSampleBufferGetNumSamples(sample) > 0,
+          let description = CMSampleBufferGetFormatDescription(sample),
+          let format = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee,
+          format.mFormatID == kAudioFormatLinearPCM,
+          format.mFormatFlags & kAudioFormatFlagIsBigEndian == 0,
+          let block = CMSampleBufferGetDataBuffer(sample) else { return nil }
+    var length = 0, contiguous = 0
+    var data: UnsafeMutablePointer<Int8>?
+    guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: &contiguous,
+                                     totalLengthOut: &length, dataPointerOut: &data) == kCMBlockBufferNoErr,
+          length > 0, contiguous == length, let data else { return nil }
+    let raw = UnsafeRawPointer(data)
+    var invalid = false
+    if format.mFormatFlags & kAudioFormatFlagIsFloat != 0 && format.mBitsPerChannel == 32 {
+        guard length % 4 == 0 else { return nil }
+        for offset in stride(from: 0, to: length, by: 4) {
+            let value = raw.loadUnaligned(fromByteOffset: offset, as: Float.self)
+            if value.isFinite && value != 0 { return true }
+            if !value.isFinite { invalid = true }
+        }
+    } else if format.mFormatFlags & kAudioFormatFlagIsFloat != 0 && format.mBitsPerChannel == 64 {
+        guard length % 8 == 0 else { return nil }
+        for offset in stride(from: 0, to: length, by: 8) {
+            let value = raw.loadUnaligned(fromByteOffset: offset, as: Double.self)
+            if value.isFinite && value != 0 { return true }
+            if !value.isFinite { invalid = true }
+        }
+    } else if format.mFormatFlags & kAudioFormatFlagIsSignedInteger != 0 && [16, 32].contains(format.mBitsPerChannel) {
+        guard length % Int(format.mBitsPerChannel / 8) == 0 else { return nil }
+        for offset in 0..<length { if raw.load(fromByteOffset: offset, as: UInt8.self) != 0 { return true } }
+    } else { return nil }
+    return invalid ? nil : false
+}
+
 /// Gain-only reference, also used to verify the processing bypass.
 func enhancedSample(_ input: Float, gainDB: Float) -> Float {
     guard input.isFinite else { return 0 }
@@ -173,6 +210,49 @@ final class EnhancementRouter {
 }
 
 func runEnhancementTests() {
+    // Real CoreMedia buffers exercise the formats produced by capture, including
+    // negative floating-point zero and one quiet sample in another channel.
+    func pcm<T>(_ values: [T], flags: AudioFormatFlags, channels: UInt32 = 1) -> CMSampleBuffer {
+        let bytes = MemoryLayout<T>.size
+        var format = AudioStreamBasicDescription(mSampleRate: 24000, mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: flags | kAudioFormatFlagIsPacked, mBytesPerPacket: UInt32(bytes) * channels,
+            mFramesPerPacket: 1, mBytesPerFrame: UInt32(bytes) * channels,
+            mChannelsPerFrame: channels, mBitsPerChannel: UInt32(bytes * 8), mReserved: 0)
+        var description: CMAudioFormatDescription?
+        precondition(CMAudioFormatDescriptionCreate(allocator: kCFAllocatorDefault, asbd: &format,
+            layoutSize: 0, layout: nil, magicCookieSize: 0, magicCookie: nil,
+            extensions: nil, formatDescriptionOut: &description) == noErr)
+        var block: CMBlockBuffer?
+        precondition(CMBlockBufferCreateWithMemoryBlock(allocator: kCFAllocatorDefault, memoryBlock: nil,
+            blockLength: values.count * bytes, blockAllocator: kCFAllocatorDefault, customBlockSource: nil,
+            offsetToData: 0, dataLength: values.count * bytes, flags: 0, blockBufferOut: &block) == noErr)
+        values.withUnsafeBytes { data in
+            precondition(CMBlockBufferReplaceDataBytes(with: data.baseAddress!, blockBuffer: block!,
+                offsetIntoDestination: 0, dataLength: data.count) == noErr)
+        }
+        var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 24000),
+            presentationTimeStamp: .zero, decodeTimeStamp: .invalid)
+        var sample: CMSampleBuffer?
+        precondition(CMSampleBufferCreateReady(allocator: kCFAllocatorDefault, dataBuffer: block,
+            formatDescription: description, sampleCount: values.count / Int(channels),
+            sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleSizeEntryCount: 0,
+            sampleSizeArray: nil, sampleBufferOut: &sample) == noErr)
+        return sample!
+    }
+    assert(captureContainsSignal(pcm([Float(0), -0.0], flags: kAudioFormatFlagIsFloat)) == false)
+    assert(captureContainsSignal(pcm([Float(0), 1e-12], flags: kAudioFormatFlagIsFloat, channels: 2)) == true)
+    assert(captureContainsSignal(pcm([Float.nan, 0], flags: kAudioFormatFlagIsFloat)) == nil)
+    assert(captureContainsSignal(pcm([Float.infinity, 0.01], flags: kAudioFormatFlagIsFloat)) == true)
+    assert(captureContainsSignal(pcm([Double(0), -0.0], flags: kAudioFormatFlagIsFloat)) == false)
+    assert(captureContainsSignal(pcm([Double(0), 1e-15], flags: kAudioFormatFlagIsFloat)) == true)
+    assert(captureContainsSignal(pcm([Int16(0), 0], flags: kAudioFormatFlagIsSignedInteger)) == false)
+    assert(captureContainsSignal(pcm([Int16(0), -1], flags: kAudioFormatFlagIsSignedInteger)) == true)
+    assert(captureContainsSignal(pcm([Int32(0), 0], flags: kAudioFormatFlagIsSignedInteger)) == false)
+    assert(captureContainsSignal(pcm([Int32(0), 1], flags: kAudioFormatFlagIsSignedInteger)) == true)
+    assert(captureContainsSignal(pcm([UInt8(128), 128], flags: 0)) == nil)
+    assert(captureContainsSignal(pcm([Int16(0), 0],
+        flags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsBigEndian)) == nil)
+    print("PASS: initial-zero detection, float/integer PCM, quiet signals, signed zero and unsupported formats")
     assert(enhancedSample(0, gainDB: 12) == 0)
     assert(enhancedSample(.nan, gainDB: 12) == 0)
     let quiet = enhancedSample(0.001, gainDB: 12)

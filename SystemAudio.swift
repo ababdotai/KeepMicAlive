@@ -20,6 +20,17 @@ enum SystemAudio {
         return value?.takeRetainedValue() as String?
     }
     static var inputUID: String? { defaultDevice(kAudioHardwarePropertyDefaultInputDevice).flatMap(uid) }
+    static func inputMuted(uid target: String) -> Bool {
+        var property = address(kAudioHardwarePropertyDevices), size: UInt32 = 0
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        guard AudioObjectGetPropertyDataSize(system, &property, 0, nil, &size) == noErr else { return false }
+        var devices = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(system, &property, 0, nil, &size, &devices) == noErr,
+              let device = devices.first(where: { uid($0) == target }) else { return false }
+        property = address(kAudioDevicePropertyMute); property.mScope = kAudioDevicePropertyScopeInput
+        var muted: UInt32 = 0; size = UInt32(MemoryLayout<UInt32>.size)
+        return AudioObjectGetPropertyData(device, &property, 0, nil, &size, &muted) == noErr && muted != 0
+    }
     static func selectInput(uid target: String) throws {
         var property = address(kAudioHardwarePropertyDevices), size: UInt32 = 0
         let system = AudioObjectID(kAudioObjectSystemObject)
