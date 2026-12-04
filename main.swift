@@ -77,16 +77,23 @@ final class SampleSink: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
     private let lock = NSLock()
     private var last: TimeInterval = 0
     private var level: Double = 0
+    private var signalProgress = InputSignalProgress()
     // Accessed only from sampleQueue.
     var enhancement: EnhancementRouter?
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        let nonzero = captureContainsSignal(sampleBuffer)
         enhancement?.consume(sampleBuffer)
         // Boost displays the processed BlackHole feed; ordinary keep-alive
         // displays the physical microphone. Do not hide noise in the UI alone.
         let db = enhancement?.outputLevelDB ?? connection.audioChannels.map { $0.averagePowerLevel }.max() ?? -160
-        lock.lock(); last = ProcessInfo.processInfo.systemUptime; level = normalizedLevel(db); lock.unlock()
+        lock.lock(); last = ProcessInfo.processInfo.systemUptime; level = normalizedLevel(db)
+        signalProgress.record(nonzero: nonzero, at: last); lock.unlock()
     }
-    func reset() { lock.lock(); last = 0; level = 0; lock.unlock() }
+    func reset() { lock.lock(); last = 0; level = 0; signalProgress = InputSignalProgress(); lock.unlock() }
+    func initialZeroDuration() -> TimeInterval {
+        lock.lock(); defer { lock.unlock() }
+        return signalProgress.zeroDuration(at: ProcessInfo.processInfo.systemUptime)
+    }
     func meter() -> Double {
         lock.lock(); defer { lock.unlock() }
         return ProcessInfo.processInfo.systemUptime - last < 0.5 ? level : 0
@@ -106,6 +113,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var outsideMonitor: Any?
     private var localMonitor: Any?
     private var systemInputID: String?
+    private var systemSyncError: String?
+    private var inputRecovery = InputRecoveryPolicy()
+    private var inputMuted = false
+    private var inputStalled = false
     private var enhancementEnabled: Bool { intent.enhancement }
     private var boostStoppedNotice = false
     private var enhancementGain: Float = 12
@@ -135,6 +146,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
     private var authorized: Bool { AVCaptureDevice.authorizationStatus(for: .audio) == .authorized }
     private var captureRequested: Bool { intent.requested }
+    private var currentName: String {
+        available.first(where: { $0.uniqueID == intent.currentID })?.localizedName ?? selectedName ?? L("unknown_device")
+    }
     private var readiness: KeepAliveIntent.Readiness {
         intent.readiness(availableIDs: Set(available.map(\.uniqueID)), authorized: authorized)
     }
@@ -279,11 +293,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.showNotice(L("panel_install_hint"))
         NSWorkspace.shared.open(URL(string: "https://existential.audio/blackhole/")!)
     }
+    private func isVirtual(_ device: AVCaptureDevice) -> Bool {
+        let type = UInt32(bitPattern: device.transportType)
+        return type == kAudioDeviceTransportTypeVirtual || type == kAudioDeviceTransportTypeAggregate
+    }
     private func refreshDevices() {
-        available = AVCaptureDevice.DiscoverySession(deviceTypes: [.microphone, .external], mediaType: .audio, position: .unspecified).devices
-        let currentSystemID = SystemAudio.inputUID
-        if !enhancementEnabled {
-            intent.followSystemInput(currentSystemID, previous: systemInputID, availableIDs: Set(available.map(\.uniqueID)))
+        available = AVCaptureDevice.DiscoverySession(deviceTypes: [.microphone, .external], mediaType: .audio, position: .unspecified).devices.filter(\.isConnected)
+        var currentSystemID = SystemAudio.inputUID
+        let oldID = intent.currentID
+        let ranked = available.sorted { usage.precedes($0.uniqueID, name: $0.localizedName, $1.uniqueID, name: $1.localizedName) }
+        let candidates = ranked.map {
+            KeepAliveIntent.Device(id: $0.uniqueID, isVirtual: isVirtual($0),
+                                   isBuiltIn: UInt32(bitPattern: $0.transportType) == kAudioDeviceTransportTypeBuiltIn)
+        }
+        intent.reconcileInput(currentSystemID, previous: systemInputID,
+                              availableIDs: Set(available.map(\.uniqueID)),
+                              fallbackIDs: KeepAliveIntent.fallbackOrder(candidates, systemID: currentSystemID), now: now)
+        // Normal keep-alive also changes the default input so dictation apps
+        // following macOS return with us. Boost keeps the user's BlackHole route.
+        if authorized, !intent.sleeping, let id = intent.systemSyncID, id == intent.currentID,
+           available.contains(where: { $0.uniqueID == id }) {
+            do {
+                try SystemAudio.selectInput(uid: id)
+                currentSystemID = id; intent.didSyncSystemInput(id); systemSyncError = nil
+            } catch { systemSyncError = L("fallback_sync_error", error.localizedDescription) }
+        } else if intent.systemSyncID == nil { systemSyncError = nil }
+        if oldID != intent.currentID {
+            retryAt = 0; failures = 0; lastError = nil
         }
         systemInputID = currentSystemID
         if let device = available.first(where: { $0.uniqueID == intent.selectedID }) {
@@ -295,11 +331,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func selectDevice(_ id: String) {
         guard !intent.sleeping, !requestingPermission else { return }
         do {
-            let changed = SystemAudio.inputUID != id || intent.selectedID != id
+            let changed = SystemAudio.inputUID != id || intent.currentID != id
             guard !enhancementEnabled || id != EnhancementRouter.destinationUID else { return }
             try SystemAudio.selectInput(uid: id)
             if changed { usage.record(id) }
-            intent.selectedID = id
+            intent.selectDevice(id)
+            systemSyncError = nil
             systemInputID = id
             UserDefaults.standard.set(id, forKey: "selectedMicrophoneID")
             retryAt = 0; failures = 0; lastError = nil
@@ -375,11 +412,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard captureRequested else { return }
         guard authorized else { openMicrophoneSettings(); return }
         retryAt = 0; failures = 0; lastError = nil
+        inputRecovery = InputRecoveryPolicy()
         if activeID != nil { suspendCapture() } else { reconcile() }
     }
     private func reconcile() {
         guard !terminating else { return }
         refreshDevices()
+        inputMuted = AVAudioApplication.shared.isInputMuted || (intent.currentID.map { SystemAudio.inputMuted(uid: $0) } ?? false)
+        inputStalled = sink.initialZeroDuration() >= 4
         var outputError: String?
         if enhancementEnabled, activeID != nil, !busy {
             let outputState = sampleQueue.sync { (sink.enhancement?.error, sink.enhancement?.retryAt ?? 0) }
@@ -390,13 +430,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         switch readiness {
         case .ready(let id):
+            inputRecovery.beginSource(id)
             if let activeID, activeID != id {
                 retryAt = 0; failures = 0; lastError = nil
                 suspendCapture()
             }
             if !busy {
                 if activeID != nil {
-                    if !sink.recent() && now - startedAt > 10 {
+                    if sink.recent(), inputRecovery.shouldRestart(zeroDuration: sink.initialZeroDuration(), now: now, muted: inputMuted) {
+                        NSLog("Restarting initial all-zero microphone input (attempt %d of 2)", inputRecovery.attempts)
+                        retryAt = now + 1
+                        suspendCapture()
+                    } else if !sink.recent() && now - startedAt > 10 {
                         recordFailure(L("no_audio")); suspendCapture()
                     } else if sink.recent() && outputError == nil { failures = 0; lastError = nil }
                 } else if now >= retryAt, let device = available.first(where: { $0.uniqueID == id }) {
@@ -404,6 +449,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         default:
+            inputRecovery = InputRecoveryPolicy()
+            inputStalled = false
             // Clear an in-flight start too. Completion from its old generation is ignored.
             if activeID != nil { suspendCapture() }
         }
@@ -413,7 +460,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let ticket = gate.advance()
         activeID = device.uniqueID; busy = true; startedAt = now
         let enhance = enhancementEnabled, gain = enhancementGain, options = voiceOptions
-        captureQueue.async {
+        let bluetooth = [kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE].contains(UInt32(bitPattern: device.transportType))
+        // Discovery can precede the Bluetooth input's actual readiness.
+        captureQueue.asyncAfter(deadline: .now() + (bluetooth ? 0.8 : 0)) {
             guard self.gate.contains(ticket) else { return }
             do {
                 self.clearSession()
@@ -495,7 +544,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .missingDevice: return L("waiting_device")
         case .needsPermission: return L("permission")
         case .ready:
-            if busy { return L("starting", selectedName ?? L("unknown_device")) }
+            if busy { return L("starting", currentName) }
+            if inputMuted { return L("input_muted") }
+            if inputStalled { return L("input_zero_waiting") }
             if let lastError {
                 let seconds = Int(ceil(retryAt - now))
                 return seconds > 0 ? L("retry_error", String(seconds), lastError) : L("retrying_error", lastError)
@@ -506,10 +557,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     private func updateUI() {
         guard item != nil else { return }
-        func isVirtual(_ device: AVCaptureDevice) -> Bool {
-            let type = UInt32(bitPattern: device.transportType)
-            return type == kAudioDeviceTransportTypeVirtual || type == kAudioDeviceTransportTypeAggregate
-        }
         let sorted = available.sorted {
             if isVirtual($0) != isVirtual($1) { return !isVirtual($0) }
             return usage.precedes($0.uniqueID, name: $0.localizedName, $1.uniqueID, name: $1.localizedName)
@@ -519,8 +566,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             devices.insert(PanelDevice(id: id, name: (selectedName ?? L("saved_device")) + " · " + L("offline"), enabled: false), at: 0)
         }
         let loginStatus = SMAppService.mainApp.status
-        let healthy = captureRequested && activeID != nil && !busy && sink.recent() && lastError == nil
-        panel.update(PanelState(devices: devices, selectedID: intent.selectedID,
+        let healthy = captureRequested && activeID != nil && !busy && sink.recent() && lastError == nil && !inputStalled && !inputMuted
+        var recoveryHint: String?
+        if intent.requested, !intent.sleeping, let fallbackID = intent.fallbackID,
+           available.contains(where: { $0.uniqueID == fallbackID }) {
+            recoveryHint = L("fallback_active", currentName, selectedName ?? L("saved_device"))
+        }
+        if let systemSyncError { recoveryHint = [recoveryHint, systemSyncError].compactMap { $0 }.joined(separator: "\n") }
+        panel.update(PanelState(devices: devices, selectedID: intent.currentID,
             systemName: available.first(where: { $0.uniqueID == systemInputID })?.localizedName ?? L("unknown_device"),
             status: message, requested: intent.requested, canToggle: !requestingPermission,
             enhancement: enhancementEnabled, gain: enhancementGain,
@@ -529,23 +582,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             loginState: loginStatus == .enabled ? .on : (loginStatus == .requiresApproval ? .mixed : .off),
             loginPending: loginStatus == .requiresApproval,
             restore: UserDefaults.standard.bool(forKey: "restoreKeepAliveOnLaunch"), boostStoppedNotice: boostStoppedNotice,
-            voiceOptions: voiceOptions))
+            voiceOptions: voiceOptions, recoveryHint: recoveryHint))
         item.button?.title = ""
         drawMeter()
     }
     private func drawMeter() {
-        let healthy = captureRequested && !intent.sleeping && activeID != nil && !busy && sink.recent() && lastError == nil
-        let connected = available.contains { $0.uniqueID == intent.selectedID }
+        let healthy = captureRequested && !intent.sleeping && activeID != nil && !busy && sink.recent() && lastError == nil && !inputStalled && !inputMuted
+        let connected = available.contains { $0.uniqueID == intent.currentID }
         let level = healthy ? sink.meter() : 0
         let state = MicIndicator.resolve(connected: connected, requested: captureRequested, healthy: healthy, level: level)
         if healthy {
             levels.removeFirst(); levels.append(level)
         } else { levels = Array(repeating: 0, count: 5) }
         item.button?.image = meterImage(levels, state: state, enhanced: enhancementEnabled && healthy)
-        let description = (selectedName ?? L("unknown_device")) + "\n" + message + "\n" + L(state.textKey)
+        let description = currentName + "\n" + message + "\n" + L(state.textKey)
             + "\n" + L(enhancementEnabled ? "meter_boost" : "meter_raw")
+            + (intent.fallbackID != nil ? "\n" + L("fallback_active", currentName, selectedName ?? L("saved_device")) : "")
         item.button?.toolTip = description
-        if state != lastIndicator || enhancementEnabled {
+        if state != lastIndicator || item.button?.accessibilityLabel() != description {
             item.button?.setAccessibilityLabel(description)
             lastIndicator = state
         }

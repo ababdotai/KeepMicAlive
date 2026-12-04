@@ -12,12 +12,14 @@
 "stream_error" = "Cannot start the audio stream";
 "waiting" = "Waiting for audio…";
 "no_audio" = "No audio received";
+"input_muted" = "Microphone muted · Unmute to resume";
+"input_zero_waiting" = "No microphone signal · Retry the connection";
 "active" = "Active · Audio stream healthy";
 "stop" = "Stop keep-alive";
 "title" = "KeepMicAlive";
 "ok" = "Got it";
 "starting" = "Starting: %@…";
-"instructions" = "Everyday use\nChoose a physical mic and turn on “Keep microphone ready” to reduce wake-up delays. Turning keep-alive off also disables boost and releases the mic. Quitting releases it too.\n\nSwitching devices\nSelecting a mic also changes the system input. Normal keep-alive follows system input changes; whisper boost stays with the selected mic. Apps with their own input selection must be changed separately.\n\nAutomatic recovery\nCapture pauses during sleep or disconnection and resumes after wake or reconnection of the same mic. Stopping manually cancels recovery.\n\nStartup\n“Launch at login” starts the app. “Restore previous keep-alive on launch” resumes capture only if keep-alive was on when you last quit. Both settings are independent and off by default. If login approval is needed, follow the link to System Settings. Place the app in Applications first.\n\nPrivacy and notes\nVersion checks contact public GitHub Releases at launch and every 8 hours. No audio is saved or uploaded. Bluetooth capture may affect headphone quality and battery life. Language follows macOS; relaunch after changing it.";
+"instructions" = "Everyday use\nChoose a physical mic and turn on “Keep microphone ready” to reduce wake-up delays. Turning keep-alive off also disables boost and releases the mic. Quitting releases it too.\n\nSwitching devices\nSelecting a mic also changes the system input. Normal keep-alive follows system input changes; whisper boost manages its capture source independently and preserves the BlackHole route. Apps with their own input selection must be changed separately.\n\nAutomatic recovery\nCapture pauses during sleep. If the mic disconnects, an available physical mic takes over; the original mic is restored when it reconnects. Choosing another device manually cancels the return. With no available mic, capture waits. Stopping cancels recovery.\n\nStartup\n“Launch at login” starts the app. “Restore previous keep-alive on launch” resumes capture only if keep-alive was on when you last quit. Both settings are independent and off by default. If login approval is needed, follow the link to System Settings. Place the app in Applications first.\n\nPrivacy and notes\nVersion checks contact public GitHub Releases at launch and every 8 hours. No audio is saved or uploaded. Bluetooth capture may affect headphone quality and battery life. Language follows macOS; relaunch after changing it.";
 "retry_now" = "Retry / check microphone access";
 "launch_at_login" = "Launch at login";
 "login_approval" = "Open Login Items settings…";
@@ -121,3 +123,5 @@
 "update_manual_installer" = "This release requires manual installation. Open the downloaded DMG and replace the app.";
 "meter_boost" = "Level: processed boost output";
 "meter_raw" = "Level: raw microphone input";
+"fallback_active" = "Using %@ temporarily; returning to %@ when it reconnects.";
+"fallback_sync_error" = "System input has not switched yet; retrying automatically: %@";
