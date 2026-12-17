@@ -8,7 +8,7 @@ func normalizedLevel(_ decibels: Float) -> Double {
     guard decibels.isFinite else { return 0 }
     return min(1, max(0, (Double(decibels) + 60) / 60))
 }
-enum MicIndicator: String, CaseIterable {
+enum MicIndicator: String, CaseIterable, Hashable {
     case disconnected, standby, waiting, quiet, signal
     static func resolve(connected: Bool, requested: Bool, healthy: Bool, level: Double) -> MicIndicator {
         guard connected else { return .disconnected }
@@ -18,6 +18,30 @@ enum MicIndicator: String, CaseIterable {
     }
     var textKey: String { "indicator_" + rawValue }
 }
+// The capsule is 10 points tall, or 20 pixels on Retina displays.
+struct MeterFrame: Hashable {
+    let state: MicIndicator
+    let enhanced: Bool
+    let step: Int
+
+    init(state: MicIndicator, enhanced: Bool, level: Double) {
+        self.state = state
+        self.enhanced = enhanced
+        step = Int((min(1, max(0, level)) * 20).rounded())
+    }
+
+    // Ignore single-pixel jitter in the background, never a status transition.
+    func stabilized(after previous: MeterFrame?, live: Bool) -> MeterFrame {
+        guard !live, let previous, previous.state == state, previous.enhanced == enhanced,
+              step > 0, previous.step > 0, abs(previous.step - step) == 1 else { return self }
+        return previous
+    }
+
+    func image() -> NSImage {
+        meterImage([Double(step) / 20], state: state, enhanced: enhanced)
+    }
+}
+
 func meterImage(_ levels: [Double], state: MicIndicator = .signal, enhanced: Bool = false) -> NSImage {
     let width: CGFloat = state == .standby ? 16 : 32
     let image = NSImage(size: NSSize(width: width, height: 22), flipped: false) { _ in
@@ -73,10 +97,25 @@ func meterImage(_ levels: [Double], state: MicIndicator = .signal, enhanced: Boo
     image.isTemplate = true
     return image
 }
+// Retain only the peak scalar between UI ticks so short sounds remain visible.
+struct MeterPeak {
+    private var peak = 0.0
+    private var latest = 0.0
+    mutating func record(_ level: Double) {
+        latest = level
+        peak = max(peak, level)
+    }
+    mutating func read(live: Bool, consume: Bool) -> Double {
+        let result = live ? latest : max(peak, latest)
+        if consume { peak = 0 }
+        return result
+    }
+}
+
 final class SampleSink: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
     private let lock = NSLock()
     private var last: TimeInterval = 0
-    private var level: Double = 0
+    private var levels = MeterPeak()
     private var signalProgress = InputSignalProgress()
     // Accessed only from sampleQueue.
     var enhancement: EnhancementRouter?
@@ -86,17 +125,18 @@ final class SampleSink: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
         // Boost displays the processed BlackHole feed; ordinary keep-alive
         // displays the physical microphone. Do not hide noise in the UI alone.
         let db = enhancement?.outputLevelDB ?? connection.audioChannels.map { $0.averagePowerLevel }.max() ?? -160
-        lock.lock(); last = ProcessInfo.processInfo.systemUptime; level = normalizedLevel(db)
+        lock.lock(); last = ProcessInfo.processInfo.systemUptime; levels.record(normalizedLevel(db))
         signalProgress.record(nonzero: nonzero, at: last); lock.unlock()
     }
-    func reset() { lock.lock(); last = 0; level = 0; signalProgress = InputSignalProgress(); lock.unlock() }
+    func reset() { lock.lock(); last = 0; levels = MeterPeak(); signalProgress = InputSignalProgress(); lock.unlock() }
     func initialZeroDuration() -> TimeInterval {
         lock.lock(); defer { lock.unlock() }
         return signalProgress.zeroDuration(at: ProcessInfo.processInfo.systemUptime)
     }
-    func meter() -> Double {
+    func meter(live: Bool = false, consume: Bool = true) -> Double {
         lock.lock(); defer { lock.unlock() }
-        return ProcessInfo.processInfo.systemUptime - last < 0.5 ? level : 0
+        guard ProcessInfo.processInfo.systemUptime - last < 0.5 else { levels = MeterPeak(); return 0 }
+        return levels.read(live: live, consume: consume)
     }
     func recent() -> Bool {
         lock.lock(); let value = last; lock.unlock()
@@ -121,7 +161,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var boostStoppedNotice = false
     private var enhancementGain: Float = 12
     private var voiceOptions = VoiceProcessingOptions()
-    private var lastIndicator: MicIndicator?
+    private var lastFrame: MeterFrame?
+    private var icons: [MeterFrame: NSImage] = [:]
+    private var lastDescription: String?
     private let usage = DeviceUsage(defaults: .standard)
     private var intent = KeepAliveIntent()
     private var available: [AVCaptureDevice] = []
@@ -142,7 +184,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var timer: Timer?
     private var meterTimer: Timer?
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []
-    private var levels = Array(repeating: 0.0, count: 5)
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
     private var authorized: Bool { AVCaptureDevice.authorizationStatus(for: .audio) == .authorized }
     private var captureRequested: Bool { intent.requested }
@@ -246,9 +287,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             observe(.default, notification) { $0.reconcile() }
         }
         observe(.default, NSApplication.didBecomeActiveNotification) { $0.updateUI() }
-        meterTimer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in self?.drawMeter() }
-        RunLoop.main.add(meterTimer!, forMode: .common)
+        observe(.default, NSPopover.didShowNotification) { $0.configureMeterTimer() }
+        observe(.default, NSPopover.didCloseNotification) { $0.configureMeterTimer() }
         timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.reconcile() }
+        timer?.tolerance = 0.1
         RunLoop.main.add(timer!, forMode: .common)
         reconcile()
         updates.start()
@@ -283,6 +325,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if popover.isShown { popover.performClose(nil); return }
         panel.beginPresentation()
         reconcile()
+        updatePanel()
         guard let button = item.button else { return }
         NSApp.activate(ignoringOtherApps: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
@@ -324,8 +367,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         systemInputID = currentSystemID
         if let device = available.first(where: { $0.uniqueID == intent.selectedID }) {
             selectedName = device.localizedName
-            UserDefaults.standard.set(device.uniqueID, forKey: "selectedMicrophoneID")
-            UserDefaults.standard.set(device.localizedName, forKey: "selectedMicrophoneName")
+            let defaults = UserDefaults.standard
+            if defaults.string(forKey: "selectedMicrophoneID") != device.uniqueID {
+                defaults.set(device.uniqueID, forKey: "selectedMicrophoneID")
+            }
+            if defaults.string(forKey: "selectedMicrophoneName") != device.localizedName {
+                defaults.set(device.localizedName, forKey: "selectedMicrophoneName")
+            }
         }
     }
     private func selectDevice(_ id: String) {
@@ -557,6 +605,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     private func updateUI() {
         guard item != nil else { return }
+        configureMeterTimer()
+        drawMeter(refreshDescription: true)
+        if popover.isShown { updatePanel() }
+    }
+    private func updatePanel() {
         let sorted = available.sorted {
             if isVirtual($0) != isVirtual($1) { return !isVirtual($0) }
             return usage.precedes($0.uniqueID, name: $0.localizedName, $1.uniqueID, name: $1.localizedName)
@@ -583,26 +636,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             loginPending: loginStatus == .requiresApproval,
             restore: UserDefaults.standard.bool(forKey: "restoreKeepAliveOnLaunch"), boostStoppedNotice: boostStoppedNotice,
             voiceOptions: voiceOptions, recoveryHint: recoveryHint))
-        item.button?.title = ""
-        drawMeter()
     }
-    private func drawMeter() {
+    private func configureMeterTimer() {
+        let running = captureRequested && !intent.sleeping && activeID != nil && !busy
+        let interval: TimeInterval = popover.isShown ? 0.125 : 1
+        if running && meterTimer?.timeInterval == interval { return }
+        meterTimer?.invalidate()
+        meterTimer = nil
+        guard running else { return }
+        let tick = Timer(timeInterval: interval, repeats: true) { [weak self] _ in self?.drawMeter() }
+        tick.tolerance = interval * 0.1
+        RunLoop.main.add(tick, forMode: .common)
+        meterTimer = tick
+    }
+
+    private func drawMeter(refreshDescription: Bool = false) {
+        guard let button = item.button else { return }
         let healthy = captureRequested && !intent.sleeping && activeID != nil && !busy && sink.recent() && lastError == nil && !inputStalled && !inputMuted
         let connected = available.contains { $0.uniqueID == intent.currentID }
-        let level = healthy ? sink.meter() : 0
+        let live = popover.isShown
+        let level = healthy ? sink.meter(live: live, consume: !refreshDescription) : 0
         let state = MicIndicator.resolve(connected: connected, requested: captureRequested, healthy: healthy, level: level)
-        if healthy {
-            levels.removeFirst(); levels.append(level)
-        } else { levels = Array(repeating: 0, count: 5) }
-        item.button?.image = meterImage(levels, state: state, enhanced: enhancementEnabled && healthy)
+        let frame = MeterFrame(state: state, enhanced: enhancementEnabled && healthy, level: level)
+            .stabilized(after: lastFrame, live: live)
+        let stateChanged = lastFrame?.state != state
+        if frame != lastFrame {
+            let icon = icons[frame] ?? frame.image()
+            icons[frame] = icon
+            button.image = icon
+            lastFrame = frame
+        }
+        guard stateChanged || refreshDescription else { return }
         let description = currentName + "\n" + message + "\n" + L(state.textKey)
             + "\n" + L(enhancementEnabled ? "meter_boost" : "meter_raw")
             + (intent.fallbackID != nil ? "\n" + L("fallback_active", currentName, selectedName ?? L("saved_device")) : "")
-        item.button?.toolTip = description
-        if state != lastIndicator || item.button?.accessibilityLabel() != description {
-            item.button?.setAccessibilityLabel(description)
-            lastIndicator = state
-        }
+        guard description != lastDescription else { return }
+        button.toolTip = description
+        button.setAccessibilityLabel(description)
+        lastDescription = description
     }
     @objc private func toggleRestore() {
         let defaults = UserDefaults.standard
@@ -665,6 +736,24 @@ if CommandLine.arguments.contains("--self-test") {
     assert(!sink.recent() && sink.meter() == 0)
     sink.reset(); assert(!sink.recent())
     try! FileManager.default.createDirectory(atPath: ".build", withIntermediateDirectories: true)
+    let frame = MeterFrame(state: .signal, enhanced: false, level: 0.5)
+    assert(frame == MeterFrame(state: .signal, enhanced: false, level: 0.51))
+    assert(frame != MeterFrame(state: .signal, enhanced: true, level: 0.5))
+    assert(frame != MeterFrame(state: .signal, enhanced: false, level: 0.55))
+    assert(MeterFrame(state: .quiet, enhanced: false, level: 0.079) !=
+           MeterFrame(state: .signal, enhanced: false, level: 0.081))
+    var peak = MeterPeak()
+    peak.record(0.8); peak.record(0.1)
+    assert(peak.read(live: false, consume: false) == 0.8)
+    assert(peak.read(live: false, consume: true) == 0.8)
+    assert(peak.read(live: false, consume: true) == 0.1)
+    peak.record(0.9); peak.record(0.2)
+    assert(peak.read(live: true, consume: true) == 0.2)
+    let jitter = MeterFrame(state: .signal, enhanced: false, level: 0.55)
+    assert(jitter.stabilized(after: frame, live: false) == frame)
+    assert(jitter.stabilized(after: frame, live: true) == jitter)
+    let boost = MeterFrame(state: .signal, enhanced: true, level: 0.55)
+    assert(boost.stabilized(after: frame, live: false) == boost)
     let image = meterImage([0.1, 0.4, 0.9, 0.7, 0.3])
     assert(image.size.width == 32 && image.isTemplate)
     if let data = image.tiffRepresentation,

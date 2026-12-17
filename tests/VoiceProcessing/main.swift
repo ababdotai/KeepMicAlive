@@ -8,7 +8,7 @@ func tone(_ frequency: Double, rate: Double, seconds: Double = 2, amplitude: Flo
     (0..<Int(rate * seconds)).map { amplitude * Float(sin(2 * .pi * frequency * Double($0) / rate)) }
 }
 func processed(_ input: [Float], rate: Double, options: VoiceProcessingOptions, gain: Float = 0, chunk: Int = 257) -> [Float] {
-    let processor = VoiceProcessor(sampleRate: rate, gainDB: gain)
+    var processor = VoiceProcessor(sampleRate: rate, gainDB: gain)
     var output = input
     for offset in stride(from: 0, to: output.count, by: chunk) {
         let count = min(chunk, output.count - offset)
@@ -21,7 +21,7 @@ func processed(_ input: [Float], rate: Double, options: VoiceProcessingOptions, 
 
 for rate in [16000.0, 24000, 44100, 48000, 96000] {
     // Verify actual sample reconstruction, not just peak or energy preservation.
-    let reducer = GentleNoiseReducer(sampleRate: rate)
+    var reducer = GentleNoiseReducer(sampleRate: rate)
     let input = tone(723, rate: rate, seconds: 0.3)
     let output = (input + [Float](repeating: 0, count: reducer.size)).map { reducer.process($0) }
     let error = zip(input, output.dropFirst(reducer.size)).map { abs($0 - $1) }.max()!
@@ -94,7 +94,7 @@ assert(processed([Float](repeating: 0, count: 48000), rate: rate, options: all).
 
 // Toggle processing and gain while the same stream continues. The filter and
 // delay state must remain continuous instead of introducing a new silent gap.
-let live = VoiceProcessor(sampleRate: rate, gainDB: 12)
+var live = VoiceProcessor(sampleRate: rate, gainDB: 12)
 var continuity = tone(1000, rate: rate, seconds: 1)
 for offset in stride(from: 0, to: continuity.count, by: 480) {
     let active = offset >= 24000
@@ -183,7 +183,7 @@ for kind in ["fan", "step", "silence-start", "breathy", "sustained"] {
     }
 }
 // Disabling denoise while idle restores the continuously warmed bypass signal.
-let toggled = VoiceProcessor(sampleRate: rate, gainDB: 0)
+var toggled = VoiceProcessor(sampleRate: rate, gainDB: 0)
 var toggledNoise = noise
 for offset in stride(from: 0, to: toggledNoise.count, by: 480) {
     toggledNoise.withUnsafeMutableBufferPointer {

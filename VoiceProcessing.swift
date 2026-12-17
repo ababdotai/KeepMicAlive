@@ -18,8 +18,8 @@ func audioLevelDB(_ samples: UnsafePointer<Float>, count: Int) -> Float {
 /// Streaming, per-channel DSP. Called exclusively on the capture sample queue.
 /// The overlap-add path stays warm even in bypass, allowing live A/B changes
 /// without restarting Bluetooth capture or changing the output's latency.
-final class VoiceProcessor {
-    private let reducer: GentleNoiseReducer
+struct VoiceProcessor {
+    private var reducer: GentleNoiseReducer
     private var highPass: SpeechBiquad
     private var presence: SpeechBiquad
     private var clarityMix: Float = 0
@@ -39,7 +39,7 @@ final class VoiceProcessor {
         pow(10, min(18, max(0, db.isFinite ? db : 0)) / 20)
     }
 
-    func process(_ samples: UnsafeMutablePointer<Float>, count: Int, gainDB: Float, options: VoiceProcessingOptions) {
+    mutating func process(_ samples: UnsafeMutablePointer<Float>, count: Int, gainDB: Float, options: VoiceProcessingOptions) {
         let targetGain = Self.linearGain(gainDB)
         let targetClarity: Float = options.voiceClarity ? 1 : 0
         reducer.enabled = options.noiseReduction
@@ -82,17 +82,27 @@ private struct SpeechBiquad {
     }
 }
 
+// Keep FFT setup ownership separate from the value-type filter state.
+// Each audio buffer gets one exclusive mutation of its channel's state.
+private final class FFTPlan {
+    let setup: FFTSetup
+    init(_ logSize: vDSP_Length) {
+        setup = vDSP_create_fftsetup(logSize, FFTRadix(kFFTRadix2))!
+    }
+    deinit { vDSP_destroy_fftsetup(setup) }
+}
+
 /// Minimum-statistics spectral attenuation plus a soft, noise-relative expander.
 /// Square-root Hann windows with 50% overlap reconstruct unity in bypass.
 /// During activity the spectral floor remains -6 dB. During settled background
 /// noise the expander adds up to -18 dB. Never hard-mute quiet microphones.
 /// Activity means a change above the noise profile, NOT identified human speech.
-final class GentleNoiseReducer {
+struct GentleNoiseReducer {
     let size: Int
     var enabled = false
     private let hop: Int
     private let logSize: vDSP_Length
-    private let fft: FFTSetup
+    private let fft: FFTPlan
     private let window: [Float]
     private var input: [Float], output: [Float], real: [Float], imaginary: [Float]
     private var power: [Float], smoothed: [Float], minimum: [Float], previousMinimum: [Float], noiseFloor: [Float], gains: [Float]
@@ -110,7 +120,7 @@ final class GentleNoiseReducer {
         // About 21 ms at 48 kHz; <= 32 ms at the tested 16–96 kHz rates.
         let exponent = Int(ceil(log2(max(256, min(4096, sampleRate * 0.02)))))
         size = 1 << exponent; hop = size / 2; logSize = vDSP_Length(exponent)
-        fft = vDSP_create_fftsetup(logSize, FFTRadix(kFFTRadix2))!
+        fft = FFTPlan(logSize)
         window = (0..<size).map { Float(sin(Double.pi * Double($0) / Double(1 << exponent))) }
         input = .init(repeating: 0, count: size); output = input; real = input; imaginary = input
         power = .init(repeating: 0, count: size/2 + 1); smoothed = power; noiseFloor = power
@@ -125,22 +135,21 @@ final class GentleNoiseReducer {
         activeNoiseGrowth = Float(pow(10, Double(hop) / (10 * sampleRate)))
         speechBins = max(1, Int(120 * Double(size) / sampleRate))...min(size/2, Int(8000 * Double(size) / sampleRate))
     }
-    deinit { vDSP_destroy_fftsetup(fft) }
 
-    func process(_ sample: Float) -> Float {
+    mutating func process(_ sample: Float) -> Float {
         let result = output[cursor]
         output[cursor] = 0; input[cursor] = sample
-        cursor = (cursor + 1) % size; pending += 1
+        cursor = (cursor + 1) & (size - 1); pending += 1
         if pending == hop { pending = 0; transform() }
         return result
     }
 
-    private func transform() {
-        for i in 0..<size { real[i] = input[(cursor + i) % size] * window[i]; imaginary[i] = 0 }
+    private mutating func transform() {
+        for i in 0..<size { real[i] = input[(cursor + i) & (size - 1)] * window[i]; imaginary[i] = 0 }
         real.withUnsafeMutableBufferPointer { r in
             imaginary.withUnsafeMutableBufferPointer { im in
                 var spectrum = DSPSplitComplex(realp: r.baseAddress!, imagp: im.baseAddress!)
-                vDSP_fft_zip(fft, &spectrum, 1, logSize, FFTDirection(kFFTDirection_Forward))
+                vDSP_fft_zip(fft.setup, &spectrum, 1, logSize, FFTDirection(kFFTDirection_Forward))
             }
         }
         for k in power.indices { power[k] = real[k] * real[k] + imaginary[k] * imaginary[k] }
@@ -213,9 +222,9 @@ final class GentleNoiseReducer {
         real.withUnsafeMutableBufferPointer { r in
             imaginary.withUnsafeMutableBufferPointer { im in
                 var spectrum = DSPSplitComplex(realp: r.baseAddress!, imagp: im.baseAddress!)
-                vDSP_fft_zip(fft, &spectrum, 1, logSize, FFTDirection(kFFTDirection_Inverse))
+                vDSP_fft_zip(fft.setup, &spectrum, 1, logSize, FFTDirection(kFFTDirection_Inverse))
             }
         }
-        for i in 0..<size { output[(cursor + i) % size] += real[i] * window[i] / Float(size) }
+        for i in 0..<size { output[(cursor + i) & (size - 1)] += real[i] * window[i] / Float(size) }
     }
 }
