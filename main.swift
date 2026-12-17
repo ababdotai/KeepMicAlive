@@ -2,6 +2,7 @@ import AppKit
 import AVFoundation
 import ServiceManagement
 import CoreAudio
+import CoreGraphics
 
 // Audio is never saved. Optional enhancement forwards transient buffers to BlackHole.
 func normalizedLevel(_ decibels: Float) -> Double {
@@ -144,6 +145,14 @@ final class SampleSink: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
     }
 }
 
+// macOS omits CGSSessionScreenIsLocked in an unlocked console session.
+// Treat an unavailable window server session as unsafe to start capture.
+private func unlockedOnConsole() -> Bool {
+    guard let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+          session[kCGSessionOnConsoleKey as String] as? Bool == true else { return false }
+    return (session["CGSSessionScreenIsLocked"] as? Bool) != true
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var item: NSStatusItem!
     private let panel = ControlPanel()
@@ -275,7 +284,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return event
         }
 
+        let distributed = DistributedNotificationCenter.default()
+        for name in ["com.apple.screenIsLocked", "com.apple.screenIsUnlocked"] {
+            distributed.addObserver(self, selector: #selector(screenLockChanged(_:)),
+                name: Notification.Name(name), object: nil, suspensionBehavior: .deliverImmediately)
+        }
         let workspace = NSWorkspace.shared.notificationCenter
+        observe(workspace, NSWorkspace.sessionDidResignActiveNotification) { $0.reconcile(.resign) }
+        observe(workspace, NSWorkspace.sessionDidBecomeActiveNotification) { $0.reconcile(.activate) }
         observe(workspace, NSWorkspace.willSleepNotification) { app in
             app.intent.sleeping = true; app.reconcile()
         }
@@ -306,6 +322,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !defaults.bool(forKey: "hasShownHelp") {
             defaults.set(true, forKey: "hasShownHelp"); showHelp()
         }
+    }
+    @objc private func screenLockChanged(_ notification: Notification) {
+        reconcile(notification.name.rawValue == "com.apple.screenIsLocked" ? .lock : .unlock)
     }
     private func observe(_ center: NotificationCenter, _ name: Notification.Name, handler: @escaping (AppDelegate) -> Void) {
         let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
@@ -354,7 +373,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                               fallbackIDs: KeepAliveIntent.fallbackOrder(candidates, systemID: currentSystemID), now: now)
         // Normal keep-alive also changes the default input so dictation apps
         // following macOS return with us. Boost keeps the user's BlackHole route.
-        if authorized, !intent.sleeping, let id = intent.systemSyncID, id == intent.currentID,
+        if authorized, !intent.paused, let id = intent.systemSyncID, id == intent.currentID,
            available.contains(where: { $0.uniqueID == id }) {
             do {
                 try SystemAudio.selectInput(uid: id)
@@ -377,7 +396,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
     private func selectDevice(_ id: String) {
-        guard !intent.sleeping, !requestingPermission else { return }
+        guard !intent.paused, !requestingPermission else { return }
         do {
             let changed = SystemAudio.inputUID != id || intent.currentID != id
             guard !enhancementEnabled || id != EnhancementRouter.destinationUID else { return }
@@ -463,8 +482,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         inputRecovery = InputRecoveryPolicy()
         if activeID != nil { suspendCapture() } else { reconcile() }
     }
-    private func reconcile() {
+    private func reconcile(_ event: SessionPrivacy.Event = .refresh) {
         guard !terminating else { return }
+        let wasRestricted = intent.privacy.paused
+        intent.privacy.update(event, unlockedOnConsole: unlockedOnConsole())
+        if intent.paused {
+            // Preserve requested modes and settings. Skip discovery, route writes,
+            // watchdog restarts and meter work while the session is unavailable.
+            if activeID != nil { suspendCapture() }
+            inputRecovery = InputRecoveryPolicy()
+            inputStalled = false
+            if popover.isShown { popover.performClose(nil) }
+            updateUI()
+            return
+        }
+        if wasRestricted { retryAt = 0; failures = 0; lastError = nil }
         refreshDevices()
         inputMuted = AVAudioApplication.shared.isInputMuted || (intent.currentID.map { SystemAudio.inputMuted(uid: $0) } ?? false)
         inputStalled = sink.initialZeroDuration() >= 4
@@ -529,6 +561,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 self.session.addOutput(output); self.session.commitConfiguration()
                 guard self.gate.contains(ticket) else { self.clearSession(); return }
+                // The session can lock during Bluetooth warm-up or configuration.
+                guard unlockedOnConsole() else {
+                    self.clearSession()
+                    DispatchQueue.main.async {
+                        guard self.gate.contains(ticket), !self.terminating else { return }
+                        self.activeID = nil; self.busy = false; self.reconcile()
+                    }
+                    return
+                }
                 self.session.startRunning()
                 guard self.session.isRunning else {
                     throw NSError(domain: "KeepAlive", code: 3, userInfo: [NSLocalizedDescriptionKey: L("stream_error")])
@@ -537,7 +578,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if enhance {
                     guard device.uniqueID != EnhancementRouter.destinationUID else { throw NSError(domain: "MicEnhancement", code: 2, userInfo: [NSLocalizedDescriptionKey: L("enhance_source")]) }
                     let router = try EnhancementRouter(gainDB: gain, options: options)
-                    self.sampleQueue.sync { self.sink.enhancement = router }
+                    self.sampleQueue.sync {
+                        guard self.gate.contains(ticket) else { router.stop(); return }
+                        self.sink.enhancement = router
+                    }
                 }
                 DispatchQueue.main.async {
                     guard self.gate.contains(ticket), !self.terminating else { return }
@@ -573,6 +617,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func suspendCapture() {
         let ticket = gate.advance()
         activeID = nil; busy = true
+        // Stop forwarding audio without waiting for AVCaptureSession.stopRunning().
+        sampleQueue.async {
+            self.sink.enhancement?.stop()
+            self.sink.enhancement = nil
+        }
         captureQueue.async {
             self.clearSession()
             DispatchQueue.main.async {
@@ -589,6 +638,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         switch readiness {
         case .stopped: return busy ? L("stopping") : L("stopped")
         case .sleeping: return L("paused_sleep")
+        case .locked: return L("paused_locked")
         case .missingDevice: return L("waiting_device")
         case .needsPermission: return L("permission")
         case .ready:
@@ -621,7 +671,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let loginStatus = SMAppService.mainApp.status
         let healthy = captureRequested && activeID != nil && !busy && sink.recent() && lastError == nil && !inputStalled && !inputMuted
         var recoveryHint: String?
-        if intent.requested, !intent.sleeping, let fallbackID = intent.fallbackID,
+        if intent.requested, !intent.paused, let fallbackID = intent.fallbackID,
            available.contains(where: { $0.uniqueID == fallbackID }) {
             recoveryHint = L("fallback_active", currentName, selectedName ?? L("saved_device"))
         }
@@ -631,14 +681,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             status: message, requested: intent.requested, canToggle: !requestingPermission,
             enhancement: enhancementEnabled, gain: enhancementGain,
             driverInstalled: (try? EnhancementRouter.destination()) != nil, sending: healthy && enhancementEnabled,
-            canRetry: !busy && !intent.sleeping,
+            canRetry: !busy && !intent.paused,
             loginState: loginStatus == .enabled ? .on : (loginStatus == .requiresApproval ? .mixed : .off),
             loginPending: loginStatus == .requiresApproval,
             restore: UserDefaults.standard.bool(forKey: "restoreKeepAliveOnLaunch"), boostStoppedNotice: boostStoppedNotice,
             voiceOptions: voiceOptions, recoveryHint: recoveryHint))
     }
     private func configureMeterTimer() {
-        let running = captureRequested && !intent.sleeping && activeID != nil && !busy
+        let running = captureRequested && !intent.paused && activeID != nil && !busy
         let interval: TimeInterval = popover.isShown ? 0.125 : 1
         if running && meterTimer?.timeInterval == interval { return }
         meterTimer?.invalidate()
@@ -652,7 +702,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func drawMeter(refreshDescription: Bool = false) {
         guard let button = item.button else { return }
-        let healthy = captureRequested && !intent.sleeping && activeID != nil && !busy && sink.recent() && lastError == nil && !inputStalled && !inputMuted
+        let healthy = captureRequested && !intent.paused && activeID != nil && !busy && sink.recent() && lastError == nil && !inputStalled && !inputMuted
         let connected = available.contains { $0.uniqueID == intent.currentID }
         let live = popover.isShown
         let level = healthy ? sink.meter(live: live, consume: !refreshDescription) : 0
@@ -710,6 +760,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         installer.stop()
         if let outsideMonitor { NSEvent.removeMonitor(outsideMonitor) }
         if let localMonitor { NSEvent.removeMonitor(localMonitor) }
+        DistributedNotificationCenter.default().removeObserver(self)
         for (center, token) in observers { center.removeObserver(token) }
         // Preserve user intent for the optional next-launch restore, but release capture now.
         captureQueue.sync { self.clearSession() }

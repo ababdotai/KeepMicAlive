@@ -31,9 +31,30 @@ struct InputRecoveryPolicy {
     }
 }
 
+/// A lock notification can arrive before the window server updates its snapshot.
+/// Keep the notification latched until an unlock, and independently require an
+/// unlocked foreground session at launch, wake and before resuming capture.
+struct SessionPrivacy {
+    enum Event { case refresh, lock, unlock, resign, activate }
+    private var lockNotified = false
+    private var inactive = false
+    private(set) var paused = false
+
+    mutating func update(_ event: Event, unlockedOnConsole: Bool) {
+        switch event {
+        case .lock: lockNotified = true
+        case .unlock: lockNotified = false
+        case .resign: inactive = true
+        case .activate: inactive = false
+        case .refresh: break
+        }
+        paused = lockNotified || inactive || !unlockedOnConsole
+    }
+}
+
 /// The saved preference survives temporary hardware loss. Fallback is session-only.
 struct KeepAliveIntent {
-    enum Readiness: Equatable { case stopped, sleeping, missingDevice, needsPermission, ready(String) }
+    enum Readiness: Equatable { case stopped, sleeping, locked, missingDevice, needsPermission, ready(String) }
     var selectedID: String?
     private(set) var fallbackID: String?
     private(set) var recovering = false
@@ -43,6 +64,8 @@ struct KeepAliveIntent {
     var currentID: String? { fallbackID ?? selectedID }
     var requested = false
     var sleeping = false
+    var privacy = SessionPrivacy()
+    var paused: Bool { sleeping || privacy.paused }
     private(set) var enhancement = false
 
     mutating func selectDevice(_ id: String) {
@@ -93,9 +116,9 @@ struct KeepAliveIntent {
 
     mutating func reconcileInput(_ current: String?, previous: String?, availableIDs: Set<String>,
                                  fallbackIDs: [String], now: TimeInterval) {
+        guard !paused else { pendingSystemChoice = nil; return }
         let topologyChanged = lastAvailableIDs != availableIDs
         defer { lastAvailableIDs = availableIDs }
-        guard !sleeping else { pendingSystemChoice = nil; return }
         if !requested {
             fallbackID = nil; recovering = false; systemSyncID = nil; pendingSystemChoice = nil
             if let current, availableIDs.contains(current) { selectedID = current }
@@ -140,6 +163,7 @@ struct KeepAliveIntent {
     func readiness(availableIDs: Set<String>, authorized: Bool) -> Readiness {
         guard requested else { return .stopped }
         guard !sleeping else { return .sleeping }
+        guard !privacy.paused else { return .locked }
         guard authorized else { return .needsPermission }
         guard let id = currentID, availableIDs.contains(id) else { return .missingDevice }
         return .ready(id)
@@ -334,6 +358,46 @@ func runRecoveryTests() {
     modes.setRequested(true)
     assert(modes.requested && !modes.enhancement)
     print("PASS: boost enables keep-alive, disabling boost preserves capture, master stop disables both")
+    // Lock is a temporary suspension, independent of sleep and user intent.
+    for mode in 0...2 {
+        var session = KeepAliveIntent(selectedID: mic)
+        session.setRequested(mode != 0)
+        if mode == 2 { session.setEnhancement(true) }
+        let active: KeepAliveIntent.Readiness = mode == 0 ? .stopped : .ready(mic)
+        let paused: KeepAliveIntent.Readiness = mode == 0 ? .stopped : .locked
+        func state() -> KeepAliveIntent.Readiness {
+            session.readiness(availableIDs: [mic], authorized: true)
+        }
+        session.privacy.update(.refresh, unlockedOnConsole: false) // launch while locked
+        assert(state() == paused)
+        session.privacy.update(.unlock, unlockedOnConsole: true)
+        assert(state() == active)
+        session.privacy.update(.lock, unlockedOnConsole: true) // snapshot still stale
+        session.privacy.update(.refresh, unlockedOnConsole: true)
+        route(&session, builtin, mic, [builtin])
+        assert(state() == paused && session.currentID == mic && session.systemSyncID == nil)
+        session.sleeping = true
+        session.privacy.update(.lock, unlockedOnConsole: false)
+        session.sleeping = false
+        assert(state() == paused) // wake is not unlock
+        session.privacy.update(.unlock, unlockedOnConsole: false)
+        assert(state() == paused) // session still locked
+        session.privacy.update(.refresh, unlockedOnConsole: true)
+        assert(state() == active && session.enhancement == (mode == 2))
+        session.privacy.update(.resign, unlockedOnConsole: true)
+        session.privacy.update(.unlock, unlockedOnConsole: true)
+        assert(state() == paused)
+        session.sleeping = true
+        session.privacy.update(.activate, unlockedOnConsole: true)
+        assert(state() == (mode == 0 ? .stopped : .sleeping))
+        session.sleeping = false
+        assert(state() == active)
+        session.privacy.update(.lock, unlockedOnConsole: false)
+        session.setRequested(false)
+        session.privacy.update(.unlock, unlockedOnConsole: true)
+        assert(state() == .stopped && !session.enhancement)
+    }
+    print("PASS: lock/unlock, locked launch, sleep overlap, inactive sessions and prior capture modes")
     let gate = CaptureGeneration()
     let starting = gate.advance()
     let stopped = gate.advance()

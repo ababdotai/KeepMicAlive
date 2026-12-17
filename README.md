@@ -47,7 +47,7 @@ All processing runs locally with macOS audio APIs and Accelerate—no AI model d
 
 Open the DMG, drag **KeepMicAlive** into **Applications**, and launch it. If upgrading from Mic KeepAlive, quit and remove the old app to avoid duplicates; settings use the same app identifier. Allow microphone access, then choose your mic and start keep-alive from the menu bar. Use the same mic in your dictation app.
 
-**[1.5.5](https://github.com/ababdotai/KeepMicAlive/releases/tag/v1.5.5)** reduces CPU use during keep-alive and whisper boost. The menu bar shows the peak level once a second in the background and updates eight times a second while the panel is open.
+**[1.5.6](https://github.com/ababdotai/KeepMicAlive/releases/tag/v1.5.6)** releases the microphone when you lock your Mac. Unlock to resume with your previous settings.
 
 Enable **Launch at login** and/or **Restore previous keep-alive on launch** in the menu if needed. Restore applies only when keep-alive was on at the previous exit. macOS may ask you to approve the login item.
 
@@ -61,7 +61,8 @@ Enable **Launch at login** and/or **Restore previous keep-alive on launch** in t
 - **Readable status:** a plain mic means available; a shield means keep-alive is healthy; a plus above it means boost is running. The mic fills with the processed output level while boost is active, or the raw input level during ordinary keep-alive. An hourglass means recovery is pending, and a disconnect badge means the target mic is unavailable. No menu bar text. Turning keep-alive off also disables whisper boost, releases the mic and stops level monitoring.
 - **Release updates:** version badge and update button in the header. Checks GitHub at launch and every 8 hours; a download button appears for a newer stable release. Click to download, verify, install and restart automatically. Your current audio settings resume after an update; checks and downloads do not interrupt capture.
 - **Your language:** follows macOS—English or Chinese.
-- **Automatic recovery:** sleep pauses capture. A disconnected mic temporarily falls back to a physical input, then returns when the original reconnects. A manual device choice cancels that return; Stop cancels recovery.
+- **Lock-screen privacy** — Locking your Mac or putting it to sleep releases the mic and pauses BlackHole output. Once awake and unlocked, KeepMicAlive resumes only the modes that were on, with the same boost settings. No setup required.
+- **Automatic recovery:** A disconnected mic temporarily falls back to a physical input, then returns when the original reconnects. A manual device choice cancels that return; Stop cancels recovery.
 - **Optional startup:** launch at login and restore previous keep-alive independently. Both default off.
 - **System mic switching:** change the macOS input from the menu, even during keep-alive. Normal keep-alive follows system changes and syncs automatic fallback/return. Boost switches its capture source while keeping your BlackHole system route intact.
 - **Clear status:** separate system input and keep-alive device, plus live capture status. Apps pinned to a specific mic need their own input setting updated.
