@@ -47,7 +47,7 @@ All processing runs locally with macOS audio APIs and Accelerate—no AI model d
 
 Open the DMG, drag **KeepMicAlive** into **Applications**, and launch it. If upgrading from Mic KeepAlive, quit and remove the old app to avoid duplicates; settings use the same app identifier. Allow microphone access, then choose your mic and start keep-alive from the menu bar. Use the same mic in your dictation app.
 
-**[1.5.4](https://github.com/ababdotai/KeepMicAlive/releases/tag/v1.5.4):** automatic fallback when a mic disconnects, return on reconnection, and bounded recovery for silent startup streams. Your boost settings stay in place.
+**[1.5.5](https://github.com/ababdotai/KeepMicAlive/releases/tag/v1.5.5)** reduces CPU use during keep-alive and whisper boost. The menu bar shows the peak level once a second in the background and updates eight times a second while the panel is open.
 
 Enable **Launch at login** and/or **Restore previous keep-alive on launch** in the menu if needed. Restore applies only when keep-alive was on at the previous exit. macOS may ask you to approve the login item.
 
