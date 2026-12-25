@@ -35,7 +35,7 @@ def main():
         run('xcrun', 'swiftc', '-target', f'{arch}-apple-macosx14.0',
             '-swift-version', '5', '-O', '-framework', 'AppKit',
             '-framework', 'AVFoundation', '-framework', 'ServiceManagement', '-framework', 'CoreAudio', '-framework', 'AudioToolbox', '-framework', 'Accelerate', ROOT / 'Localization.swift', ROOT / 'RecoveryPolicy.swift',
-            ROOT / 'SystemAudio.swift', ROOT / 'VoiceProcessing.swift', ROOT / 'Enhancement.swift', ROOT / 'UpdateSupport.swift', ROOT / 'Updates.swift', ROOT / 'UpdateInstaller.swift', ROOT / 'ControlPanel.swift', ROOT / 'main.swift', '-o', binary)
+            ROOT / 'SystemAudio.swift', ROOT / 'DirectAudio.swift', ROOT / 'VoiceProcessing.swift', ROOT / 'Enhancement.swift', ROOT / 'UpdateSupport.swift', ROOT / 'Updates.swift', ROOT / 'UpdateInstaller.swift', ROOT / 'ControlPanel.swift', ROOT / 'main.swift', '-o', binary)
         slices.append(binary)
         helper = BUILD / f'KeepMicAliveUpdater-{arch}'
         run('xcrun', 'swiftc', '-target', f'{arch}-apple-macosx14.0', '-swift-version', '5', '-O',

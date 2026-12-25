@@ -31,11 +31,12 @@ struct MeterFrame: Hashable {
         step = Int((min(1, max(0, level)) * 20).rounded())
     }
 
-    // Ignore single-pixel jitter in the background, never a status transition.
-    func stabilized(after previous: MeterFrame?, live: Bool) -> MeterFrame {
-        guard !live, let previous, previous.state == state, previous.enhanced == enhanced,
-              step > 0, previous.step > 0, abs(previous.step - step) == 1 else { return self }
-        return previous
+    // Let the meter timer own level changes. The two-second watchdog must
+    // still reflect device, silence and boost transitions immediately.
+    func stabilized(after previous: MeterFrame?, live: Bool, statusOnly: Bool = false) -> MeterFrame {
+        guard !live, let previous, previous.state == state, previous.enhanced == enhanced else { return self }
+        if statusOnly || (step > 0 && previous.step > 0 && abs(previous.step - step) == 1) { return previous }
+        return self
     }
 
     func image() -> NSImage {
@@ -121,13 +122,16 @@ final class SampleSink: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
     // Accessed only from sampleQueue.
     var enhancement: EnhancementRouter?
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        let nonzero = captureContainsSignal(sampleBuffer)
+        // Only startup zeros can trigger a reconnect. The sample queue is
+        // the sole writer and is drained before reset.
+        let nonzero = signalProgress.receivedSignal ? nil : captureContainsSignal(sampleBuffer)
         enhancement?.consume(sampleBuffer)
         // Boost displays the processed BlackHole feed; ordinary keep-alive
         // displays the physical microphone. Do not hide noise in the UI alone.
-        let db = enhancement?.outputLevelDB ?? connection.audioChannels.map { $0.averagePowerLevel }.max() ?? -160
+        let db = enhancement?.outputLevelDB ?? connection.audioChannels.reduce(Float(-160)) { max($0, $1.averagePowerLevel) }
         lock.lock(); last = ProcessInfo.processInfo.systemUptime; levels.record(normalizedLevel(db))
-        signalProgress.record(nonzero: nonzero, at: last); lock.unlock()
+        if !signalProgress.receivedSignal { signalProgress.record(nonzero: nonzero, at: last) }
+        lock.unlock()
     }
     func reset() { lock.lock(); last = 0; levels = MeterPeak(); signalProgress = InputSignalProgress(); lock.unlock() }
     func initialZeroDuration() -> TimeInterval {
@@ -191,6 +195,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var failures = 0
     private var lastError: String?
     private var timer: Timer?
+    private var idleWakeTimer: Timer?
     private var meterTimer: Timer?
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
@@ -290,6 +295,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 name: Notification.Name(name), object: nil, suspensionBehavior: .deliverImmediately)
         }
         let workspace = NSWorkspace.shared.notificationCenter
+        // Display sleep can precede lock or system sleep by minutes. Keep
+        // these independent so a dark wake cannot reopen the microphone.
+        intent.displaysAsleep = CGDisplayIsAsleep(CGMainDisplayID()) != 0
+        observe(workspace, NSWorkspace.screensDidSleepNotification) { app in
+            app.intent.displaysAsleep = true; app.reconcile()
+        }
+        observe(workspace, NSWorkspace.screensDidWakeNotification) { app in
+            app.intent.displaysAsleep = false; app.reconcile()
+        }
         observe(workspace, NSWorkspace.sessionDidResignActiveNotification) { $0.reconcile(.resign) }
         observe(workspace, NSWorkspace.sessionDidBecomeActiveNotification) { $0.reconcile(.activate) }
         observe(workspace, NSWorkspace.willSleepNotification) { app in
@@ -305,7 +319,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         observe(.default, NSApplication.didBecomeActiveNotification) { $0.updateUI() }
         observe(.default, NSPopover.didShowNotification) { $0.configureMeterTimer() }
         observe(.default, NSPopover.didCloseNotification) { $0.configureMeterTimer() }
-        timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.reconcile() }
+        timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
+            guard let self, self.captureRequested || self.popover.isShown else { return }
+            self.reconcile()
+        }
         timer?.tolerance = 0.1
         RunLoop.main.add(timer!, forMode: .common)
         reconcile()
@@ -373,7 +390,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                               fallbackIDs: KeepAliveIntent.fallbackOrder(candidates, systemID: currentSystemID), now: now)
         // Normal keep-alive also changes the default input so dictation apps
         // following macOS return with us. Boost keeps the user's BlackHole route.
-        if authorized, !intent.paused, let id = intent.systemSyncID, id == intent.currentID,
+        if let id = intent.systemSyncID, !intent.paused, authorized, id == intent.currentID,
            available.contains(where: { $0.uniqueID == id }) {
             do {
                 try SystemAudio.selectInput(uid: id)
@@ -482,21 +499,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         inputRecovery = InputRecoveryPolicy()
         if activeID != nil { suspendCapture() } else { reconcile() }
     }
+    private var idleSeconds: TimeInterval {
+        // kCGAnyInputEventType is a C macro. Only ask for elapsed time,
+        // without an event tap or access to the contents of keyboard events.
+        guard let any = CGEventType(rawValue: UInt32.max) else { return 0 }
+        return CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: any)
+    }
+    private func boostHasReader() -> Bool? {
+        guard let destination = try? EnhancementRouter.destination() else { return false }
+        return SystemAudio.hasInputReader(destination)
+    }
+    private func updateIdleWakeTimer() {
+        guard intent.idle else { idleWakeTimer?.invalidate(); idleWakeTimer = nil; return }
+        guard idleWakeTimer == nil else { return }
+        // Only the lightweight idle counter needs a faster cadence. The
+        // normal watchdog handles changes to BlackHole consumers.
+        let wake = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+            guard let self, self.idleSeconds < KeepAliveIntent.idleLimit else { return }
+            self.reconcile()
+        }
+        wake.tolerance = 0.05
+        RunLoop.main.add(wake, forMode: .common)
+        idleWakeTimer = wake
+    }
     private func reconcile(_ event: SessionPrivacy.Event = .refresh) {
         guard !terminating else { return }
-        let wasRestricted = intent.privacy.paused
+        let wasPaused = intent.paused
         intent.privacy.update(event, unlockedOnConsole: unlockedOnConsole())
+        let inactivity = intent.restricted || !captureRequested ? 0 : idleSeconds
+        intent.updateIdle(seconds: inactivity, readerActive: boostHasReader())
+        updateIdleWakeTimer()
         if intent.paused {
             // Preserve requested modes and settings. Skip discovery, route writes,
             // watchdog restarts and meter work while the session is unavailable.
             if activeID != nil { suspendCapture() }
             inputRecovery = InputRecoveryPolicy()
             inputStalled = false
-            if popover.isShown { popover.performClose(nil) }
-            updateUI()
+            if intent.restricted && popover.isShown { popover.performClose(nil) }
+            if !wasPaused || lastFrame == nil || popover.isShown || meterTimer != nil { updateUI() }
             return
         }
-        if wasRestricted { retryAt = 0; failures = 0; lastError = nil }
+        if wasPaused { retryAt = 0; failures = 0; lastError = nil }
         refreshDevices()
         inputMuted = AVAudioApplication.shared.isInputMuted || (intent.currentID.map { SystemAudio.inputMuted(uid: $0) } ?? false)
         inputStalled = sink.initialZeroDuration() >= 4
@@ -546,6 +589,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard self.gate.contains(ticket) else { return }
             do {
                 self.clearSession()
+                SystemAudio.allowIdleSleep()
                 let input = try AVCaptureDeviceInput(device: device)
                 let output = AVCaptureAudioDataOutput()
                 output.setSampleBufferDelegate(self.sink, queue: self.sampleQueue)
@@ -639,6 +683,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .stopped: return busy ? L("stopping") : L("stopped")
         case .sleeping: return L("paused_sleep")
         case .locked: return L("paused_locked")
+        case .idle: return L("paused_idle")
         case .missingDevice: return L("waiting_device")
         case .needsPermission: return L("permission")
         case .ready:
@@ -708,7 +753,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let level = healthy ? sink.meter(live: live, consume: !refreshDescription) : 0
         let state = MicIndicator.resolve(connected: connected, requested: captureRequested, healthy: healthy, level: level)
         let frame = MeterFrame(state: state, enhanced: enhancementEnabled && healthy, level: level)
-            .stabilized(after: lastFrame, live: live)
+            .stabilized(after: lastFrame, live: live, statusOnly: refreshDescription)
         let stateChanged = lastFrame?.state != state
         if frame != lastFrame {
             let icon = icons[frame] ?? frame.image()
@@ -755,7 +800,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func quitApp() { NSApp.terminate(nil) }
     func applicationWillTerminate(_ notification: Notification) {
         terminating = true; gate.advance()
-        timer?.invalidate(); meterTimer?.invalidate()
+        timer?.invalidate(); idleWakeTimer?.invalidate(); meterTimer?.invalidate()
         updates.stop()
         installer.stop()
         if let outsideMonitor { NSEvent.removeMonitor(outsideMonitor) }
@@ -805,6 +850,10 @@ if CommandLine.arguments.contains("--self-test") {
     assert(jitter.stabilized(after: frame, live: true) == jitter)
     let boost = MeterFrame(state: .signal, enhanced: true, level: 0.55)
     assert(boost.stabilized(after: frame, live: false) == boost)
+    let loud = MeterFrame(state: .signal, enhanced: false, level: 0.9)
+    assert(loud.stabilized(after: frame, live: false, statusOnly: true) == frame)
+    assert(loud.stabilized(after: frame, live: false) == loud)
+    assert(boost.stabilized(after: frame, live: false, statusOnly: true) == boost)
     let image = meterImage([0.1, 0.4, 0.9, 0.7, 0.3])
     assert(image.size.width == 32 && image.isTemplate)
     if let data = image.tiffRepresentation,

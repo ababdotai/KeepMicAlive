@@ -6,7 +6,7 @@ FLAGS := -target $(shell uname -m)-apple-macosx14.0 -swift-version 5 -framework 
 
 build:
 	mkdir -p "$(APP)/Contents/MacOS"
-	$(SWIFTC) $(FLAGS) -O Localization.swift RecoveryPolicy.swift SystemAudio.swift VoiceProcessing.swift Enhancement.swift UpdateSupport.swift Updates.swift UpdateInstaller.swift ControlPanel.swift main.swift -o "$(APP)/Contents/MacOS/KeepMicAlive"
+	$(SWIFTC) $(FLAGS) -O Localization.swift RecoveryPolicy.swift SystemAudio.swift DirectAudio.swift VoiceProcessing.swift Enhancement.swift UpdateSupport.swift Updates.swift UpdateInstaller.swift ControlPanel.swift main.swift -o "$(APP)/Contents/MacOS/KeepMicAlive"
 	mkdir -p "$(APP)/Contents/Resources"
 	cp -R Resources/. "$(APP)/Contents/Resources/"
 	cp Info.plist "$(APP)/Contents/Info.plist"
@@ -29,7 +29,7 @@ test:
 	.build/update-install-test
 	$(SWIFTC) -swift-version 5 -framework Accelerate VoiceProcessing.swift tests/VoiceProcessing/main.swift -o .build/voice-processing-test
 	.build/voice-processing-test
-	$(SWIFTC) $(FLAGS) Localization.swift RecoveryPolicy.swift SystemAudio.swift VoiceProcessing.swift Enhancement.swift UpdateSupport.swift Updates.swift UpdateInstaller.swift ControlPanel.swift main.swift -o .build/KeepMicAlive-test
+	$(SWIFTC) $(FLAGS) Localization.swift RecoveryPolicy.swift SystemAudio.swift DirectAudio.swift VoiceProcessing.swift Enhancement.swift UpdateSupport.swift Updates.swift UpdateInstaller.swift ControlPanel.swift main.swift -o .build/KeepMicAlive-test
 	cp -R Resources/. .build/
 	.build/KeepMicAlive-test --self-test
 	.build/KeepMicAlive-test --localization-report -AppleLanguages '(en)'
@@ -45,6 +45,6 @@ clean:
 # Explicit opt-in: sends a quiet synthetic tone only to BlackHole and reads it back.
 test-enhancement-loopback:
 	mkdir -p .build
-	$(SWIFTC) $(FLAGS) -DROUTING_TESTS Localization.swift SystemAudio.swift VoiceProcessing.swift Enhancement.swift tests/EnhancementLoopback/main.swift -o .build/enhancement-check
+	$(SWIFTC) $(FLAGS) -DROUTING_TESTS Localization.swift SystemAudio.swift DirectAudio.swift VoiceProcessing.swift Enhancement.swift tests/EnhancementLoopback/main.swift -o .build/enhancement-check
 	cp -R Resources/. .build/
 	.build/enhancement-check

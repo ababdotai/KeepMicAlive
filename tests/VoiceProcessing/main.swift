@@ -192,4 +192,18 @@ for offset in stride(from: 0, to: toggledNoise.count, by: 480) {
     }
 }
 assert(db(rms(toggledNoise.suffix(24000)) / rms(noise.suffix(24000))) > -0.1)
+// Switch mid-hop and re-enable after the bypass has settled. No new delay,
+// clipped onset or uninitialized spectral history is allowed.
+var switched = GentleNoiseReducer(sampleRate: rate)
+let switchedNoise = (noise + noise).enumerated().map { i, sample in
+    switched.enabled = (12001..<142003).contains(i) || i >= 202051
+    return switched.process(sample)
+}
+for index in [12001, 142003, 202051] {
+    for i in (index - 100)..<(index + 100) {
+        assert(switchedNoise[i].isFinite && abs(switchedNoise[i]) < 0.002)
+    }
+}
+assert(zip(switchedNoise[178000..<190000], noise[(178000-latency)..<(190000-latency)]).allSatisfy { abs($0 - $1) < 1e-7 })
+assert(db(rms(switchedNoise.suffix(24000)) / rms(noise.suffix(24000))) < -15)
 print("PASS: 5-rate idle suppression, fan/hiss, noise-level changes, zero-filled startup, sustained/breathy activity, denoise bypass restoration")

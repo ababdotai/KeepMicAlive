@@ -16,8 +16,8 @@ func audioLevelDB(_ samples: UnsafePointer<Float>, count: Int) -> Float {
 }
 
 /// Streaming, per-channel DSP. Called exclusively on the capture sample queue.
-/// The overlap-add path stays warm even in bypass, allowing live A/B changes
-/// without restarting Bluetooth capture or changing the output's latency.
+/// Keep the same overlap and delay in bypass without running a spectral
+/// analysis of audio the user doesn't want denoised.
 struct VoiceProcessor {
     private var reducer: GentleNoiseReducer
     private var highPass: SpeechBiquad
@@ -145,6 +145,23 @@ struct GentleNoiseReducer {
     }
 
     private mutating func transform() {
+        // At unity gain, FFT + inverse FFT reconstruct the windowed input.
+        // Retain the overlapping tails so toggling never drops a half-window.
+        if !enabled && mix < 0.0001 {
+            if mix != 0 {
+                mix = 0
+                frames = 0
+                windowFrames = 0
+                hold = 0
+                quietGain = 1
+                for k in noiseFloor.indices { noiseFloor[k] = 0; gains[k] = 1 }
+            }
+            for i in 0..<size {
+                let index = (cursor + i) & (size - 1)
+                output[index] += input[index] * window[i] * window[i]
+            }
+            return
+        }
         for i in 0..<size { real[i] = input[(cursor + i) & (size - 1)] * window[i]; imaginary[i] = 0 }
         real.withUnsafeMutableBufferPointer { r in
             imaginary.withUnsafeMutableBufferPointer { im in

@@ -4,7 +4,7 @@ import Foundation
 /// Once a real sample arrives, later silence is normal and never triggers repair.
 struct InputSignalProgress {
     private var firstZero: TimeInterval?
-    private var receivedSignal = false
+    private(set) var receivedSignal = false
     mutating func record(nonzero: Bool?, at time: TimeInterval) {
         if nonzero == true { receivedSignal = true; firstZero = nil }
         else if nonzero == false && !receivedSignal { firstZero = firstZero ?? time }
@@ -54,7 +54,7 @@ struct SessionPrivacy {
 
 /// The saved preference survives temporary hardware loss. Fallback is session-only.
 struct KeepAliveIntent {
-    enum Readiness: Equatable { case stopped, sleeping, locked, missingDevice, needsPermission, ready(String) }
+    enum Readiness: Equatable { case stopped, sleeping, locked, idle, missingDevice, needsPermission, ready(String) }
     var selectedID: String?
     private(set) var fallbackID: String?
     private(set) var recovering = false
@@ -64,8 +64,20 @@ struct KeepAliveIntent {
     var currentID: String? { fallbackID ?? selectedID }
     var requested = false
     var sleeping = false
+    var displaysAsleep = false
     var privacy = SessionPrivacy()
-    var paused: Bool { sleeping || privacy.paused }
+    static let idleLimit: TimeInterval = 10 * 60
+    private(set) var idle = false
+    var restricted: Bool { sleeping || displaysAsleep || privacy.paused }
+    var paused: Bool { restricted || idle }
+    mutating func updateIdle(seconds: TimeInterval, readerActive: @autoclosure () -> Bool?) {
+        guard requested, !restricted, seconds.isFinite, seconds >= Self.idleLimit else {
+            idle = false
+            return
+        }
+        if !enhancement { idle = true }
+        else if let reading = readerActive() { idle = !reading }
+    }
     private(set) var enhancement = false
 
     mutating func selectDevice(_ id: String) {
@@ -81,6 +93,7 @@ struct KeepAliveIntent {
     mutating func setRequested(_ enabled: Bool) {
         requested = enabled
         if !enabled {
+            idle = false
             enhancement = false; fallbackID = nil; recovering = false
             systemSyncID = nil; pendingSystemChoice = nil
         }
@@ -162,8 +175,9 @@ struct KeepAliveIntent {
     }
     func readiness(availableIDs: Set<String>, authorized: Bool) -> Readiness {
         guard requested else { return .stopped }
-        guard !sleeping else { return .sleeping }
+        guard !sleeping && !displaysAsleep else { return .sleeping }
         guard !privacy.paused else { return .locked }
+        guard !idle else { return .idle }
         guard authorized else { return .needsPermission }
         guard let id = currentID, availableIDs.contains(id) else { return .missingDevice }
         return .ready(id)
@@ -392,12 +406,38 @@ func runRecoveryTests() {
         assert(state() == (mode == 0 ? .stopped : .sleeping))
         session.sleeping = false
         assert(state() == active)
+        session.displaysAsleep = true
+        session.sleeping = true
+        session.sleeping = false // dark wake
+        assert(session.paused && state() == (mode == 0 ? .stopped : .sleeping))
+        session.privacy.update(.lock, unlockedOnConsole: false)
+        session.displaysAsleep = false // display wake alone does not unlock
+        assert(state() == paused)
+        session.privacy.update(.unlock, unlockedOnConsole: true)
+        assert(state() == active && session.enhancement == (mode == 2))
+        let threshold = KeepAliveIntent.idleLimit
+        let inactive: KeepAliveIntent.Readiness = mode == 0 ? .stopped : .idle
+        session.updateIdle(seconds: threshold - 1, readerActive: false)
+        assert(state() == active)
+        session.updateIdle(seconds: threshold, readerActive: true)
+        assert(state() == (mode == 2 ? active : inactive))
+        session.updateIdle(seconds: threshold, readerActive: nil)
+        assert(state() == (mode == 2 ? active : inactive))
+        session.updateIdle(seconds: threshold, readerActive: false)
+        assert(state() == inactive)
+        session.updateIdle(seconds: threshold, readerActive: nil)
+        assert(state() == inactive)
+        session.updateIdle(seconds: threshold, readerActive: true)
+        assert(state() == (mode == 2 ? active : inactive))
+        session.updateIdle(seconds: 0, readerActive: false)
+        assert(state() == active && session.enhancement == (mode == 2))
+        session.updateIdle(seconds: threshold, readerActive: false)
         session.privacy.update(.lock, unlockedOnConsole: false)
         session.setRequested(false)
         session.privacy.update(.unlock, unlockedOnConsole: true)
-        assert(state() == .stopped && !session.enhancement)
+        assert(state() == .stopped && !session.enhancement && !session.idle)
     }
-    print("PASS: lock/unlock, locked launch, sleep overlap, inactive sessions and prior capture modes")
+    print("PASS: lock/unlock, display sleep, dark wake, idle time, BlackHole readers and prior capture modes")
     let gate = CaptureGeneration()
     let starting = gate.advance()
     let stopped = gate.advance()

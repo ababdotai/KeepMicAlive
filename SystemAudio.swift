@@ -3,6 +3,16 @@ import Foundation
 
 /// Changes only the default input route; the output route is never written.
 enum SystemAudio {
+    // This HAL property belongs to the calling process. Set it before starting
+    // either side of the audio graph, including after a Core Audio restart.
+    static func allowIdleSleep() {
+        var property = address(kAudioHardwarePropertySleepingIsAllowed)
+        var allowed: UInt32 = 1
+        let result = AudioObjectSetPropertyData(AudioObjectID(kAudioObjectSystemObject), &property,
+                                               0, nil, UInt32(MemoryLayout<UInt32>.size), &allowed)
+        if result != noErr { NSLog("Core Audio idle sleep policy unavailable (%d)", result) }
+    }
+
     static func address(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
         AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
     }
@@ -20,6 +30,39 @@ enum SystemAudio {
         return value?.takeRetainedValue() as String?
     }
     static var inputUID: String? { defaultDevice(kAudioHardwarePropertyDefaultInputDevice).flatMap(uid) }
+
+    // Only needed after extended inactivity. BlackHole's device-wide running
+    // flag includes our own writer, so check input streams of other processes.
+    // If the HAL cannot enumerate clients, avoid interrupting a live consumer.
+    static func hasInputReader(_ device: AudioDeviceID) -> Bool? {
+        func ids(_ id: AudioObjectID, _ selector: AudioObjectPropertySelector,
+                 scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> [AudioObjectID]? {
+            var property = address(selector), size: UInt32 = 0
+            property.mScope = scope
+            guard AudioObjectGetPropertyDataSize(id, &property, 0, nil, &size) == noErr else { return nil }
+            guard size > 0 else { return [] }
+            let stride = MemoryLayout<AudioObjectID>.stride
+            var values = [AudioObjectID](repeating: 0, count: Int(size) / stride)
+            guard AudioObjectGetPropertyData(id, &property, 0, nil, &size, &values) == noErr else { return nil }
+            return Array(values.prefix(Int(size) / stride))
+        }
+        func value(_ id: AudioObjectID, _ selector: AudioObjectPropertySelector) -> UInt32? {
+            var property = address(selector), result: UInt32 = 0
+            var size = UInt32(MemoryLayout<UInt32>.size)
+            guard AudioObjectGetPropertyData(id, &property, 0, nil, &size, &result) == noErr else { return nil }
+            return result
+        }
+        if value(device, kAudioDevicePropertyDeviceIsRunningSomewhere) == 0 { return false }
+        guard let clients = ids(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyProcessObjectList) else { return nil }
+        for client in clients {
+            guard let running = value(client, kAudioProcessPropertyIsRunningInput) else { return nil }
+            if running == 0 || value(client, kAudioProcessPropertyPID) == UInt32(getpid()) { continue }
+            guard let inputs = ids(client, kAudioProcessPropertyDevices, scope: kAudioObjectPropertyScopeInput) else { return nil }
+            if inputs.contains(device) { return true }
+        }
+        return false
+    }
+
     static func inputMuted(uid target: String) -> Bool {
         var property = address(kAudioHardwarePropertyDevices), size: UInt32 = 0
         let system = AudioObjectID(kAudioObjectSystemObject)

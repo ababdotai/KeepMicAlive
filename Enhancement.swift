@@ -48,8 +48,17 @@ func enhancedSample(_ input: Float, gainDB: Float) -> Float {
 
 final class EnhancementRouter {
     static let destinationUID = "BlackHole2ch_UID"
-    private let engine = AVAudioEngine()
-    private let player = AVAudioPlayerNode()
+    private lazy var player = AVAudioPlayerNode()
+    private lazy var engine: AVAudioEngine = {
+        let result = AVAudioEngine()
+        result.attach(player)
+        return result
+    }()
+    private var direct: DirectOutput?
+    private var usingEngine = false
+    private var convertedPCM: AVAudioPCMBuffer?
+    private var capturePCM: AVAudioPCMBuffer?
+    private var captureDescription: CMFormatDescription?
     private var format: AVAudioFormat
     private let deviceID: AudioDeviceID
     private var converter: AVAudioConverter?
@@ -89,7 +98,6 @@ final class EnhancementRouter {
             throw Self.failure(L("enhance_failed"))
         }
         format = initialFormat
-        engine.attach(player)
         do { try bindOutput() }
         catch {
             // Keep the physical input running while deferred Bluetooth route
@@ -106,7 +114,9 @@ final class EnhancementRouter {
     }
     private func resetOutput() {
         outputLevelDB = -160
-        player.stop(); engine.stop()
+        direct?.stop(); direct = nil
+        if usingEngine { player.stop(); engine.stop(); usingEngine = false }
+        convertedPCM = nil; capturePCM = nil; captureDescription = nil
         lock.lock(); generation += 1; queued = 0; lock.unlock()
         converter = nil; inputFormat = nil; processors = []
     }
@@ -114,6 +124,12 @@ final class EnhancementRouter {
     /// write the system's default route, which would retrigger the mode change.
     private func bindOutput() throws {
         resetOutput()
+        if let output = DirectOutput(deviceID) {
+            format = output.format
+            direct = output
+            return
+        }
+        usingEngine = true
         guard SystemAudio.uid(deviceID) == Self.destinationUID,
               let unit = engine.outputNode.audioUnit else { throw Self.failure(L("enhance_missing")) }
         var device = deviceID
@@ -145,9 +161,23 @@ final class EnhancementRouter {
     // Bound queued audio to avoid growing latency.
     func consume(_ sample: CMSampleBuffer) {
         outputLevelDB = -160
+        guard let description = CMSampleBufferGetFormatDescription(sample) else { return }
+        let frames = AVAudioFrameCount(CMSampleBufferGetNumSamples(sample))
+        guard frames > 0 else { return }
+        if captureDescription !== description || (capturePCM?.frameCapacity ?? 0) < frames {
+            guard let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(description),
+                  let sourceFormat = AVAudioFormat(streamDescription: asbd) else { error = L("enhance_failed") + " (source format)"; return }
+            capturePCM = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: frames)
+            captureDescription = description
+        }
+        guard let source = capturePCM else { error = L("enhance_failed") + " (source buffer)"; return }
+        source.frameLength = frames
+        let copyStatus = CMSampleBufferCopyPCMDataIntoAudioBufferList(sample, at: 0, frameCount: Int32(source.frameLength), into: source.mutableAudioBufferList)
+        guard copyStatus == noErr else { error = L("enhance_failed") + " (PCM copy: \(copyStatus))"; return }
         let now = ProcessInfo.processInfo.systemUptime
         if error != nil && now < retryAt { return }
-        if error != nil || currentOutput() != deviceID || !engine.isRunning {
+        let active = direct?.healthy(at: now) ?? (usingEngine && currentOutput() == deviceID && engine.isRunning)
+        if error != nil || !active {
             do { try bindOutput(); error = nil; failures = 0; retryAt = 0 }
             catch {
                 resetOutput()
@@ -157,23 +187,31 @@ final class EnhancementRouter {
                 return
             }
         }
-        guard let description = CMSampleBufferGetFormatDescription(sample),
-              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(description),
-              let sourceFormat = AVAudioFormat(streamDescription: asbd),
-              let source = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: AVAudioFrameCount(CMSampleBufferGetNumSamples(sample))) else { error = L("enhance_failed") + " (source format)"; return }
-        source.frameLength = source.frameCapacity
-        let copyStatus = CMSampleBufferCopyPCMDataIntoAudioBufferList(sample, at: 0, frameCount: Int32(source.frameLength), into: source.mutableAudioBufferList)
-        guard copyStatus == noErr else { error = L("enhance_failed") + " (PCM copy: \(copyStatus))"; return }
+        send(source)
+    }
+    private func send(_ source: AVAudioPCMBuffer) {
+        let sourceFormat = source.format
         if inputFormat != sourceFormat {
             converter = AVAudioConverter(from: sourceFormat, to: format)
             inputFormat = sourceFormat
-            processors = (0..<Int(format.channelCount)).map { _ in VoiceProcessor(sampleRate: format.sampleRate, gainDB: gainDB) }
+            // A mono mic has one stream
+            // of history. Duplicate it only after EQ, denoising and limiting.
+            let count = min(sourceFormat.channelCount, format.channelCount)
+            processors = (0..<count).map { _ in VoiceProcessor(sampleRate: format.sampleRate, gainDB: gainDB) }
         }
         guard let converter else { error = L("enhance_failed") + " (converter unavailable)"; return }
-        lock.lock(); let full = queued >= 4; lock.unlock()
-        if full { return }
+        if direct == nil {
+            lock.lock(); let full = queued >= 4; lock.unlock()
+            if full { return }
+        }
         let capacity = AVAudioFrameCount(ceil(Double(source.frameLength) * format.sampleRate / sourceFormat.sampleRate)) + 64
-        guard let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return }
+        // Only the direct writer copies synchronously. The player owns each
+        // buffer until its completion handler, so never reuse its storage.
+        if direct != nil && (convertedPCM?.frameCapacity ?? 0) < capacity {
+            convertedPCM = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity)
+        }
+        guard let output = convertedPCM ?? AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return }
+        output.frameLength = 0
         var supplied = false
         var conversionError: NSError?
         let status = converter.convert(to: output, error: &conversionError) { _, result in
@@ -182,9 +220,16 @@ final class EnhancementRouter {
         }
         guard status != .error, conversionError == nil else { error = L("enhance_failed") + " (\(conversionError?.localizedDescription ?? "conversion failed"))"; return }
         guard output.frameLength > 0, let channels = output.floatChannelData else { return }
-        for channel in 0..<Int(format.channelCount) {
+        for channel in processors.indices {
             processors[channel].process(channels[channel], count: Int(output.frameLength), gainDB: gainDB, options: voiceOptions)
             outputLevelDB = max(outputLevelDB, audioLevelDB(channels[channel], count: Int(output.frameLength)))
+        }
+        if let direct {
+            if !direct.send(channels, mono: processors.count == 1, frames: Int(output.frameLength)) { outputLevelDB = -160 }
+            return
+        }
+        if processors.count == 1 {
+            channels[1].update(from: channels[0], count: Int(output.frameLength))
         }
         lock.lock(); queued += 1; let ticket = generation; lock.unlock()
         player.scheduleBuffer(output, completionCallbackType: .dataConsumed) { [weak self] _ in
@@ -204,12 +249,41 @@ final class EnhancementRouter {
         let status = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &target, UInt32(MemoryLayout<AudioDeviceID>.size))
         guard status == noErr else { throw Self.failure("test route change: \(status)") }
     }
-    var isBoundToDestination: Bool { currentOutput() == deviceID && engine.isRunning }
+    var isBoundToDestination: Bool { direct?.healthy(at: ProcessInfo.processInfo.systemUptime) ?? (usingEngine && currentOutput() == deviceID && engine.isRunning) }
+    var isDirect: Bool { direct != nil }
     #endif
     func stop() { resetOutput() }
 }
 
 func runEnhancementTests() {
+    // Independent input/output callback sizes, partial reads, wraparound,
+    // backpressure and silence must not reorder frames or repeat old speech.
+    let fifo = StereoFIFO(capacity: 4)
+    let a: [Float] = [1, 2, 3, 4], b: [Float] = [5, 6, 7, 8]
+    func read(_ frames: Int) -> [Float] {
+        var values = [Float](repeating: -1, count: frames * 2)
+        fifo.pull(&values, frames: frames)
+        return values
+    }
+    assert(read(2) == [0, 0, 0, 0])
+    assert(fifo.consumeHeartbeat() && !fifo.consumeHeartbeat())
+    assert(fifo.push(a, b, frames: 3) && fifo.push(b, a, frames: 2))
+    assert(read(2) == [1, 5, 2, 6])
+    assert(read(4) == [3, 7, 5, 1, 6, 2, 0, 0])
+    for _ in 0..<4 { assert(fifo.push(a, a, frames: 2)) }
+    assert(!fifo.push(b, b, frames: 1))
+    assert(read(8) == Array(repeating: [Float(1), 1, 2, 2], count: 4).flatMap { $0 })
+    assert(!fifo.push(a, a, frames: 5) && read(1) == [0, 0])
+    // Simulate a route change with a partially read head and pending audio.
+    // Releasing the queue must be safe without another render callback.
+    do {
+        let pending = StereoFIFO(capacity: 4)
+        var pair = [Float](repeating: 0, count: 2)
+        for _ in 0..<4 { assert(pending.push(a, b, frames: 4)) }
+        pending.pull(&pair, frames: 1)
+        assert(pair == [1, 5])
+    }
+    print("PASS: stereo transfer, partial reads, bounded queue, silence and pending teardown")
     // Real CoreMedia buffers exercise the formats produced by capture, including
     // negative floating-point zero and one quiet sample in another channel.
     func pcm<T>(_ values: [T], flags: AudioFormatFlags, channels: UInt32 = 1) -> CMSampleBuffer {
