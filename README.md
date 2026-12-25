@@ -47,7 +47,7 @@ All processing runs locally with macOS audio APIs and Accelerate—no AI model d
 
 Open the DMG, drag **KeepMicAlive** into **Applications**, and launch it. If upgrading from Mic KeepAlive, quit and remove the old app to avoid duplicates; settings use the same app identifier. Allow microphone access, then choose your mic and start keep-alive from the menu bar. Use the same mic in your dictation app.
 
-**[1.5.6](https://github.com/ababdotai/KeepMicAlive/releases/tag/v1.5.6)** releases the microphone when you lock your Mac. Unlock to resume with your previous settings.
+**[1.5.7](https://github.com/ababdotai/KeepMicAlive/releases/tag/v1.5.7)** pauses the mic after 10 minutes of inactivity. If your dictation app is reading boosted audio from BlackHole, capture stays on.
 
 Enable **Launch at login** and/or **Restore previous keep-alive on launch** in the menu if needed. Restore applies only when keep-alive was on at the previous exit. macOS may ask you to approve the login item.
 
@@ -62,7 +62,7 @@ Enable **Launch at login** and/or **Restore previous keep-alive on launch** in t
 - **Release updates:** version badge and update button in the header. Checks GitHub at launch and every 8 hours; a download button appears for a newer stable release. Click to download, verify, install and restart automatically. Your current audio settings resume after an update; checks and downloads do not interrupt capture.
 - **Your language:** follows macOS—English or Chinese.
 - **Lock-screen privacy** — Locking your Mac or putting it to sleep releases the mic and pauses BlackHole output. Once awake and unlocked, KeepMicAlive resumes only the modes that were on, with the same boost settings. No setup required.
-- **Power saving (development build)** — KeepMicAlive allows macOS to sleep during capture and releases the mic when the displays sleep. After 10 minutes without keyboard or pointer activity, capture pauses unless another app is reading the boosted BlackHole input. Move the pointer or press a key to resume. Bluetooth mics may need a moment to wake.
+- **Power saving** — KeepMicAlive lets macOS sleep and releases the mic when the displays sleep. After 10 minutes without keyboard or pointer activity, capture pauses unless another app is reading boosted audio from BlackHole. Press a key or move the pointer to resume. Bluetooth mics may need a moment to wake.
 - **Automatic recovery:** A disconnected mic temporarily falls back to a physical input, then returns when the original reconnects. A manual device choice cancels that return; Stop cancels recovery.
 - **Optional startup:** launch at login and restore previous keep-alive independently. Both default off.
 - **System mic switching:** change the macOS input from the menu, even during keep-alive. Normal keep-alive follows system changes and syncs automatic fallback/return. Boost switches its capture source while keeping your BlackHole system route intact.
